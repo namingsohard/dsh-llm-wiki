@@ -42,20 +42,26 @@ Expect a `# == dsh-llm-wiki` layer containing `- id: wiki`. Then restart the app
 
 ## Host compatibility
 
-Checked against **dsh 0.1.5-rc.1 through 0.2.1-alpha.1**. Whether a host loads this plugin at all is decided by `dsh-app-boot`: it takes every `@deepseek-ai/dsh*` key in `peerDependencies` and runs `semver.satisfies(hostVersion, range, { includePrerelease: true })`. One miss and the bundle is skipped — `Plugin dsh-llm-wiki@… is incompatible with dsh …` in the host log, and the plugin row disabled — with nothing else to explain why the tools never appeared. That is why the ranges are an explicit `||` list of releases this plugin has actually been run against, rather than a caret over versions nobody has tested: an honest "not yet" beats a silent claim. (0.2.x hosts additionally accept an exact-version exemption via `dsh plugin allow-version` / the profile's `compatibility.json`; reaching for it instead of widening the list above is how a plugin ends up running on a host nobody checked.)
+Checked against **dsh 0.1.5-rc.1 through 0.2.1-rc.2**. Whether a host loads this plugin at all is decided by `dsh-app-boot`: it takes every `@deepseek-ai/dsh*` key in `peerDependencies` and runs `semver.satisfies(hostVersion, range, { includePrerelease: true })`. One miss and the bundle is skipped — `Plugin dsh-llm-wiki@… is incompatible with dsh …: requirements {…}` in the host log, and the plugin row disabled — with nothing else to explain why the tools never appeared. That is why the ranges are an explicit `||` list of releases this plugin has actually been run against, rather than a caret over versions nobody has tested: an honest "not yet" beats a silent claim. (0.2.x hosts additionally accept an exact-version exemption via `dsh plugin allow-version` / the profile's `compatibility.json`; reaching for it instead of widening the list above is how a plugin ends up running on a host nobody checked.)
 
 | host line | versions | note |
 | --- | --- | --- |
 | 0.1.5-rc.1 → 0.1.6-alpha.2 | rc.1, rc.2, rc.3, alpha.1, alpha.2 | session format **v3** |
 | 0.1.7-alpha.1 → 0.1.7-rc.2 | alpha.1, alpha.2, rc.1, rc.2 | session format **v4** |
 | 0.2.0-rc.1 → 0.2.1-alpha.1 | rc.1, rc.2, alpha.1 | session format **v4**; no seam changes — the gate, the events, and the seats below are byte-identical to 0.1.7-rc.2 |
+| 0.2.1-rc.1 → 0.2.1-rc.2 | rc.1, rc.2 | session format **v4**; every seam re-checked on both artifacts (they differ only in version strings), one gate rule added — see below |
 
 What 0.1.7 changed for a plugin like this one, and what the code does about it (all still true on 0.2.x):
 
 - **Session format v4** retired the `{ kind: 'plugin', plugin: <name> }` message source: appending one is refused with *"format v4 message requires a producer-owned source kind"*, and the v3→v4 migration rewrites old rows of unknown producers to `plugin:<name>`. The nudge therefore signs its reminder as `plugin:dsh-llm-wiki` — valid on v4, valid on v3 (which only requires a non-empty `kind`), and identical to what its own pre-v4 reminders become after migration.
 - **Observation moved off the waterfall.** The turn counters now ride `tools/result` (an emit over the frozen outcome, listener failures contained by the harness) instead of `tools/post-execute`, so a wiki observer can never sit in the path of a tool decision. Folded `agent/pre-step` decisions are spread rather than rebuilt, so decision fields newer than this plugin survive.
 
-Everything else this plugin touches — `defineTool`, the `user-approval` request shape, `agent/pre-step`, `webServer.register`, `ctx.get('connection', false).requestRejection`, the sidebar-right tab seats, the client manifest — is declared identically across the whole range. `test/compat.test.ts` fails if the manifest and the tested list drift apart; adding a host release means appending it there and to both peer ranges.
+What 0.2.1-rc.1 changed, and what this plugin does about it:
+
+- **The gate learned `engines.dsh`.** `evaluatePluginCompatibility` now lets an own `engines.dsh` range decide alone, ignoring `peerDependencies` entirely, and the mismatch diagnostic renamed `peerDependencies` to `requirements`. This plugin deliberately declares no `engines.dsh` — `test/compat.test.ts` fails if one appears — so the measured peer list above stays the single answer on both host spellings instead of drifting into a second, unmeasured range nobody keeps in step.
+- **The runtime re-pointed its own pins**: cordis `~4.0.5` and Schemastery `3.18.5`, both already admitted by `^4.0.2` and `^3.18.4` here, and still one copy each in a profile.
+
+Everything else this plugin touches — `defineTool`, the `user-approval` request shape, `agent/pre-step`, `webServer.register`, `ctx.get('connection', false).requestRejection`, the sidebar-right tab seats, the client manifest — is declared identically across the whole range. On the 0.2.1-rc line that was not just read off the artifacts: the built plugin was composed against the published `0.2.1-rc.1` and `0.2.1-rc.2` packages, where all seven tools registered and executed, the prompt section and the runtime-context snapshot assembled, and the `tools/result` → `agent/pre-step` nudge folded its `plugin:dsh-llm-wiki` reminder. `test/compat.test.ts` fails if the manifest and the tested list drift apart; adding a host release means appending it there and to both peer ranges.
 
 ## Configuration
 
@@ -126,7 +132,7 @@ src/
 └── tools/                    the seven model-facing tools
 client/wiki-client.js         hand-written browser bundle (sidebar Wiki tab)
 prompts/                      router / extraction / mutation / validation playbooks
-test/                         vitest suites (176 tests, incl. the host-compatibility contract)
+test/                         vitest suites (179 tests, incl. the host-compatibility contract)
 ```
 
 Deep design notes (why link-only sources, why the resident prompt is byte-stable, why the nudge rides the next step) live in `DSH-Wiki_Project_Blueprint.md` and the playbooks under `prompts/`.
@@ -137,7 +143,7 @@ Deep design notes (why link-only sources, why the resident prompt is byte-stable
 pnpm install
 pnpm build        # tsc -> lib/ (committed; DSH loads it directly)
 pnpm typecheck
-pnpm test         # vitest, 176 tests
+pnpm test         # vitest, 179 tests
 pnpm smoke        # end-to-end passes against the built artifact
 pnpm prompt:size  # guard the resident-prompt byte budget
 ```

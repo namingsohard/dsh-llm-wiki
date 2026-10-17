@@ -17,8 +17,9 @@ import { NUDGE_SOURCE_KIND } from '../src/hooks/wiki-nudge.js';
  * instead of silently disabling the plugin in the field.
  *
  * It also pins the two manifest shapes the loaders read (`dsh.bundle.patch`,
- * `dsh.client` + `exports['./client']`) and the one message shape the session
- * format tightened in 0.1.7.
+ * `dsh.client` + `exports['./client']`), the one message shape the session
+ * format tightened in 0.1.7, and — from 0.2.1-rc.1 onward — the absence of an
+ * own `engines.dsh`, which would otherwise overrule this list inside the host.
  */
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -54,6 +55,8 @@ export const SUPPORTED_HOSTS: readonly string[] = [
   '0.2.0-rc.1',
   '0.2.0-rc.2',
   '0.2.1-alpha.1',
+  '0.2.1-rc.1',
+  '0.2.1-rc.2',
 ];
 
 /** The peers the host gate inspects: `@deepseek-ai/dsh` and `@deepseek-ai/dsh-*`. */
@@ -95,16 +98,31 @@ describe('host compatibility contract', () => {
   it('does not claim hosts nobody has run it on', () => {
     // 0.2.1 (stable) is deliberately absent: only the published 0.2.x runtimes
     // above have been seam-checked, and a stable release must earn its token.
-    for (const future of ['0.1.4-rc.1', '0.1.8-alpha.1', '0.2.0-alpha.1', '0.2.1', '0.3.0-alpha.1']) {
+    // 0.2.1-alpha.5 is absent for the same reason in the other direction — it
+    // shipped, but nobody ever ran the plugin against it, and the rc line was
+    // checked against alpha.1 rather than the alphas in between.
+    for (const future of ['0.1.4-rc.1', '0.1.8-alpha.1', '0.2.0-alpha.1', '0.2.1-alpha.5', '0.2.1', '0.3.0-alpha.1']) {
       for (const [name, range] of gatedPeers) {
         expect(admits(range, future), `${name} must NOT claim ${future}`).toBe(false);
       }
     }
   });
 
+  it('lets the peer list stay the load gate on 0.2.1-rc.1+ hosts', () => {
+    // dsh 0.2.1-rc.1 taught `evaluatePluginCompatibility` to let an own
+    // `engines.dsh` range decide alone: with one present, peerDependencies are
+    // ignored. That would silently move the gate to a second list nobody keeps
+    // in step with the seam checks, so this plugin deliberately has no
+    // `engines.dsh` — the measured peer list above stays the single answer.
+    const engines = (manifest as unknown as { engines?: Record<string, string> }).engines ?? {};
+    expect(engines).not.toHaveProperty('dsh');
+  });
+
   it('ships one schemastery line, matching what the newest supported host carries', () => {
     // Two copies of Schemastery in one tree declare the same global interface
-    // and break declaration emit; the 0.1.7 host chain pins ~3.18.4.
+    // and break declaration emit. The 0.1.7 host chain pinned ~3.18.4 and the
+    // 0.2.1-rc.2 chain carries 3.18.5, which this range admits without pulling
+    // a second copy into a profile that already has the host's own.
     expect(manifest.dependencies['@deepseek-ai/schemastery']).toBe('^3.18.4');
   });
 });

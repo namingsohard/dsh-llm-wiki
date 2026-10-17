@@ -15,6 +15,10 @@ coverage/
 *.log
 .tmp/
 
+# Host-compatibility audit scaffolding (fetch/drift/seams/gate/hostcheck scripts
+# may be kept here locally; the artifacts and scratch host trees never belong)
+.compat/
+
 # OS droppings
 .DS_Store
 Thumbs.db

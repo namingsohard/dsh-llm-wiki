@@ -39,7 +39,7 @@ import type { WikiPromptStats } from '../prompt.js';
  *
  * Host compatibility (the versions `package.json` peers admit): `tools/result`,
  * `agent/pre-step`, `subagent/start` and the `{ id, role, content, source }`
- * message shape are declared identically from 0.1.5-rc.1 through 0.1.7-rc.2, so
+ * message shape are declared identically from 0.1.5-rc.1 through 0.2.1-rc.2, so
  * this module needs no version branching — with one exception, the message
  * `source`, which session format v4 tightened; see {@link NUDGE_SOURCE_KIND}.
  *
