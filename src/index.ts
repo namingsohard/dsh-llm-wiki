@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { Config as ConfigSchema, resolveConfig, resolveWikiRoot, type WikiConfig } from './config.js';
+import { announceHostCompat } from './host-compat.js';
 import { createPromptSource } from './prompt.js';
 import { Mutator } from './mutation/mutator.js';
 import { WikiStore } from './storage/markdown-store.js';
@@ -102,4 +103,8 @@ export function apply(ctx: Context, config?: Partial<WikiConfig>): void {
   );
 
   ctx.logger?.info?.('dsh-llm-wiki: active — semantic memory at %s (write gate: %s, nudge: %s)', root, resolved.approval, resolved.nudge);
+
+  // `engines.dsh` has no upper bound, so a host newer than anything measured here
+  // loads this bundle silently. Say so once, if it can be established at all.
+  announceHostCompat(ctx);
 }
