@@ -40,6 +40,15 @@ export interface WikiPageMeta {
   /** ISO-8601 last-mutation timestamp. */
   updated: string;
   tags: string[];
+  /**
+   * Other names the subject goes by: translated titles, other scripts
+   * (`調月リオン`), romanizations (`Tsukatsuki Rio`), common abbreviations.
+   * Scored exactly like a tag (weight 3, counted as `strong`), because that is
+   * what they are — the same identity, spelled the way another session will
+   * type it. A page whose title is Chinese is otherwise unreachable from a
+   * Japanese or English query: no folding exists anywhere in the retriever.
+   */
+  aliases?: string[];
   links: WikiLink[];
   /** Source page ids this page is grounded in. */
   sources: string[];
@@ -81,19 +90,30 @@ export interface SearchHit {
  * bigram counts 1, a lone Han character 0.4 (it is a substring of many
  * unrelated words), a two-letter Latin token 0.6. Everything here is expressed
  * in those units, so `matched / total` is a coverage ratio in [0, 1] and
- * `strong >= 1` means at least one specific term hit the title or a tag.
+ * `strong >= 1` means at least one specific term hit the page's identity
+ * fields: its title, one of its tags/aliases, or its id.
  */
 export interface MatchStats {
   /** Weighted query terms this page matched, in any field. */
   matched: number;
   /** Weighted content-bearing query terms the query asked for. */
   total: number;
-  /** Weighted subset of {@link MatchStats.matched} found in the title or tags. */
+  /** Weighted subset of {@link MatchStats.matched} found in the identity fields (title, tags/aliases, id). */
   strong: number;
 }
 
-/** How well the existing wiki covers a query; drives the Knowledge Router. */
-export type Coverage = 'none' | 'low' | 'partial' | 'high';
+/**
+ * How well the existing wiki covers a query; drives the Knowledge Router.
+ *
+ * `none | low | partial | high` are the four verdicts the router itself
+ * computes. `staged` and `evidence` are *not* retrieval verdicts: they are
+ * annotations the tool layer stamps onto a decision when it found something
+ * that is not (yet) live knowledge — a proposal parked in `staging/`, or a
+ * source recorded in the acquisition journal but never written up. They exist
+ * so the model is told the truth ("we have this, but it is not readable yet")
+ * instead of hearing `none` and re-fetching the same material.
+ */
+export type Coverage = 'none' | 'low' | 'partial' | 'high' | 'staged' | 'evidence';
 
 /** Playbook topics served by `wiki_guide`. */
 export type GuideTopic = 'router' | 'extraction' | 'mutation' | 'validation';

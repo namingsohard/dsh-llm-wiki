@@ -19,6 +19,10 @@ const PACKAGES = [
   '@deepseek-ai/dsh-session',
   '@deepseek-ai/dsh-session-format-v3-to-v4',
   '@deepseek-ai/dsh-tools',
+  // The web tools are a seam of this plugin's own: the nudge keys off web_search /
+  // web_fetch results, so their names, argument shape and "the turn continues"
+  // contract are read by src/hooks/wiki-nudge.ts.
+  '@deepseek-ai/dsh-tool-web',
   '@deepseek-ai/dsh-agent',
   '@deepseek-ai/dsh-subagent',
   '@deepseek-ai/dsh-system-prompt',

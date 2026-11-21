@@ -22,13 +22,37 @@ export type WikiApprovalMode = 'staging' | 'inline' | 'off';
 
 /**
  * The web-access nudge (see `hooks/wiki-nudge.ts`).
- * - `next-step`: when a turn used web tools without any wiki tool, fold one
- *   reminder into the next step's input — before the model composes its answer,
- *   and without extending the turn. The default.
+ * - `debt`: when a turn learned something outside the wiki (web/read/browser)
+ *   while the wiki did not cover it, and nothing was written back, deliver one
+ *   short hint on the tool result that caused it plus one fallback reminder
+ *   before the model composes its answer — the turn is never extended. The
+ *   default.
  * - `off`: register no listeners; the prompt is the only guidance.
- * The legacy spelling `turn-end` is accepted and normalized to `next-step`.
+ * The legacy spellings `next-step` and `turn-end` are accepted and normalized
+ * to `debt` (0.5 renamed the mode when the trigger moved from "a wiki tool ran"
+ * to "the turn owes the wiki a capture").
  */
-export type WikiNudgeMode = 'next-step' | 'off';
+export type WikiNudgeMode = 'debt' | 'next-step' | 'off';
+
+/**
+ * What a captured fact does by default (see the `wiki_capture` tool).
+ * - `stage`: park it in `staging/` and let the user approve it. The default.
+ * - `inline`: ask through the harness approval channel at call time.
+ * - `off`: `wiki_capture` reports the write gate is closed and does nothing.
+ * Independent of {@link WikiApprovalMode}, which governs the low-level
+ * `wiki_mutate` / `wiki_source_save` tools.
+ */
+export type WikiCapturePolicy = 'stage' | 'inline' | 'off';
+
+/**
+ * How `wiki_capture` scores admission for the page it drafts.
+ * - `implicit`: the capture is already an explicit, user-gated proposal, so the
+ *   four admission scores are derived from the evidence (a URL + a gist) instead
+ *   of being asked of the model. Removes the four self-graded fields that made
+ *   `wiki_mutate create` the most expensive capture call in the harness.
+ * - `scored`: keep the v0.4 behaviour and require explicit scores.
+ */
+export type WikiCaptureAdmission = 'implicit' | 'scored';
 
 /**
  * How the write path treats a link whose target no page answers (a dangling
@@ -70,6 +94,26 @@ export interface WikiConfig {
   maxStagedBytes: number;
   /** Reminder folded into the next step after a turn browsed the web without the wiki. */
   nudge: WikiNudgeMode;
+  /** Also attach the short hint to the tool result that created the capture debt. */
+  nudgeInline: boolean;
+  /** Whether subagents that read external material are reminded too. */
+  nudgeSubagents: boolean;
+  /** After this many ignored reminders in one session, stay quiet for the rest of it. */
+  refusalLatch: number;
+  /** Default write gate for `wiki_capture`. */
+  capturePolicy: WikiCapturePolicy;
+  /** How `wiki_capture` scores admission. */
+  captureAdmission: WikiCaptureAdmission;
+  /** Let `wiki_search` report pages that are still parked in `staging/`. */
+  searchStaged: boolean;
+  /** Record every external acquisition (query, URL, title, short snippet) in `journal/`. */
+  journal: boolean;
+  /** Days of acquisition journal to keep. */
+  journalMaxDays: number;
+  /** Snippet cap per journal record (characters). */
+  journalSnippetChars: number;
+  /** Verbose decision logging for the nudge/debt machinery. */
+  debug: boolean;
   /** How the write path handles a link target that no page answers. */
   linkTargetCheck: LinkTargetCheck;
   /** Nominate candidate links for a page being created or updated (never auto-written). */
@@ -102,7 +146,17 @@ export const DEFAULT_CONFIG: WikiConfig = {
   mutationLog: true,
   approval: 'staging',
   maxStagedBytes: 64 * 1024,
-  nudge: 'next-step',
+  nudge: 'debt',
+  nudgeInline: true,
+  nudgeSubagents: true,
+  refusalLatch: 2,
+  capturePolicy: 'stage',
+  captureAdmission: 'implicit',
+  searchStaged: true,
+  journal: true,
+  journalMaxDays: 90,
+  journalSnippetChars: 200,
+  debug: false,
   linkTargetCheck: 'warn',
   linkSuggest: true,
   linkSuggestLimit: 5,
@@ -168,9 +222,45 @@ export const Config = Schema.object({
   maxStagedBytes: Schema.natural()
     .default(DEFAULT_CONFIG.maxStagedBytes)
     .description('Cap on one staged payload in bytes; oversized bodies are refused at stage time rather than truncated.'),
-  nudge: Schema.union([Schema.const('next-step'), Schema.const('turn-end'), Schema.const('off')])
+  nudge: Schema.union([Schema.const('debt'), Schema.const('next-step'), Schema.const('turn-end'), Schema.const('off')])
     .default(DEFAULT_CONFIG.nudge)
-    .description('Web-access nudge. next-step (default): if a turn called web_search / web_fetch while no wiki tool ran, fold one reminder into the next step input so the model checks the wiki before composing its answer (the turn is not extended). "turn-end" is accepted as a legacy alias for next-step. off: no listeners are registered.'),
+    .description('Capture-debt nudge. debt (default): when a turn learned something outside the wiki while the wiki did not cover it and nothing was written back, one short hint rides the tool result that caused it and one reminder is folded into the next step input (the turn is not extended). "next-step" and "turn-end" are accepted as legacy aliases. off: no listeners are registered.'),
+  nudgeInline: Schema.boolean()
+    .default(DEFAULT_CONFIG.nudgeInline)
+    .description('Attach the short capture hint to the tool result that created the debt (same step, no extra step). Off: only the reminder before the answer is used.'),
+  nudgeSubagents: Schema.boolean()
+    .default(DEFAULT_CONFIG.nudgeSubagents)
+    .description('Also track capture debt for subagents that read external material, instead of only the parent turn.'),
+  refusalLatch: Schema.natural()
+    .min(0)
+    .max(20)
+    .default(DEFAULT_CONFIG.refusalLatch)
+    .description('After this many consecutive reminders in one session that the model ignored, the plugin stays quiet for the rest of that session. 0 disables the latch.'),
+  capturePolicy: Schema.union([Schema.const('stage'), Schema.const('inline'), Schema.const('off')])
+    .default(DEFAULT_CONFIG.capturePolicy)
+    .description('What wiki_capture does by default: stage (default) parks the proposal in staging/ for the user to approve, inline asks through the harness approval channel, off refuses.'),
+  captureAdmission: Schema.union([Schema.const('implicit'), Schema.const('scored')])
+    .default(DEFAULT_CONFIG.captureAdmission)
+    .description('How wiki_capture scores admission. implicit (default): derived from the evidence, because the capture is already a user-gated proposal. scored: require the four explicit scores like wiki_mutate create.'),
+  searchStaged: Schema.boolean()
+    .default(DEFAULT_CONFIG.searchStaged)
+    .description('Let wiki_search report pages that are still parked in staging/ (coverage "staged", never counted as coverage). Off: staged work stays invisible until wiki_review promotes it.'),
+  journal: Schema.boolean()
+    .default(DEFAULT_CONFIG.journal)
+    .description('Record every external acquisition (query, URL, title and a short snippet) in <wiki>/journal/. This is a receipt layer, never page text; wiki_search falls back to it as coverage "evidence".'),
+  journalMaxDays: Schema.number()
+    .min(1)
+    .max(3650)
+    .default(DEFAULT_CONFIG.journalMaxDays)
+    .description('How many days of acquisition journal to keep.'),
+  journalSnippetChars: Schema.number()
+    .min(40)
+    .max(2000)
+    .default(DEFAULT_CONFIG.journalSnippetChars)
+    .description('Snippet cap per journal record, in characters.'),
+  debug: Schema.boolean()
+    .default(DEFAULT_CONFIG.debug)
+    .description('Log every capture-debt decision (fire or suppress, and why) for diagnosis.'),
   linkTargetCheck: Schema.union([Schema.const('warn'), Schema.const('strict'), Schema.const('off')])
     .default(DEFAULT_CONFIG.linkTargetCheck)
     .description('What a link to a page that does not exist does. warn (default): the write applies and names the dangling edge in the result; strict: the write is refused (ids created earlier in the same batch count as existing); off: silent.'),
@@ -204,6 +294,12 @@ function linkTargetCheckOf(config?: Partial<WikiConfig>): LinkTargetCheck {
   return raw === 'strict' || raw === 'off' ? (raw as LinkTargetCheck) : 'warn';
 }
 
+/** Same tolerance for the capture gate: only an explicit alternative leaves `stage`. */
+function capturePolicyOf(config?: Partial<WikiConfig>): WikiCapturePolicy {
+  const raw = String(config?.capturePolicy ?? DEFAULT_CONFIG.capturePolicy);
+  return raw === 'inline' || raw === 'off' ? (raw as WikiCapturePolicy) : 'stage';
+}
+
 /** Fill defaults and normalize inter-field constraints. */
 export function resolveConfig(config?: Partial<WikiConfig> | undefined): WikiConfig {  const merged: WikiConfig = {
     wikiRoot: config?.wikiRoot ?? DEFAULT_CONFIG.wikiRoot,
@@ -219,9 +315,19 @@ export function resolveConfig(config?: Partial<WikiConfig> | undefined): WikiCon
     mutationLog: config?.mutationLog ?? DEFAULT_CONFIG.mutationLog,
     approval: config?.approval ?? DEFAULT_CONFIG.approval,
     maxStagedBytes: config?.maxStagedBytes ?? DEFAULT_CONFIG.maxStagedBytes,
-    // Absent, legacy (`turn-end`) and foreign values all normalize to the one
-    // live mode; only an explicit `off` turns the hook off.
-    nudge: String(config?.nudge ?? DEFAULT_CONFIG.nudge) === 'off' ? 'off' : 'next-step',
+    // Absent, legacy (`next-step`/`turn-end`) and foreign values all normalize
+    // to the one live mode; only an explicit `off` turns the hook off.
+    nudge: String(config?.nudge ?? DEFAULT_CONFIG.nudge) === 'off' ? 'off' : 'debt',
+    nudgeInline: config?.nudgeInline ?? DEFAULT_CONFIG.nudgeInline,
+    nudgeSubagents: config?.nudgeSubagents ?? DEFAULT_CONFIG.nudgeSubagents,
+    refusalLatch: config?.refusalLatch ?? DEFAULT_CONFIG.refusalLatch,
+    capturePolicy: capturePolicyOf(config),
+    captureAdmission: String(config?.captureAdmission ?? DEFAULT_CONFIG.captureAdmission) === 'scored' ? 'scored' : 'implicit',
+    searchStaged: config?.searchStaged ?? DEFAULT_CONFIG.searchStaged,
+    journal: config?.journal ?? DEFAULT_CONFIG.journal,
+    journalMaxDays: config?.journalMaxDays ?? DEFAULT_CONFIG.journalMaxDays,
+    journalSnippetChars: config?.journalSnippetChars ?? DEFAULT_CONFIG.journalSnippetChars,
+    debug: config?.debug ?? DEFAULT_CONFIG.debug,
     linkTargetCheck: linkTargetCheckOf(config),
     linkSuggest: config?.linkSuggest ?? DEFAULT_CONFIG.linkSuggest,
     linkSuggestLimit: config?.linkSuggestLimit ?? DEFAULT_CONFIG.linkSuggestLimit,
@@ -236,6 +342,11 @@ export function resolveConfig(config?: Partial<WikiConfig> | undefined): WikiCon
   // A hand-edited settings.yaml must not silently disable the write gate.
   if (merged.approval !== 'staging' && merged.approval !== 'inline' && merged.approval !== 'off') merged.approval = DEFAULT_CONFIG.approval;
   if (merged.maxStagedBytes < 1024) merged.maxStagedBytes = 1024;
+  if (merged.refusalLatch < 0) merged.refusalLatch = 0;
+  if (merged.refusalLatch > 20) merged.refusalLatch = 20;
+  if (merged.journalMaxDays < 1) merged.journalMaxDays = 1;
+  if (merged.journalSnippetChars < 40) merged.journalSnippetChars = 40;
+  if (merged.journalSnippetChars > 2000) merged.journalSnippetChars = 2000;
   // Graph feedback stays useful at any corpus size, but never unbounded.
   if (merged.linkSuggestLimit < 1) merged.linkSuggestLimit = 1;
   if (merged.linkSuggestLimit > 20) merged.linkSuggestLimit = 20;

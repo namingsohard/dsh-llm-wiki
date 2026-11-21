@@ -91,6 +91,9 @@ export function serializePage(meta: WikiPageMeta, body: string): string {
   lines.push(`created: ${meta.created}`);
   lines.push(`updated: ${meta.updated}`);
   lines.push(`tags: ${arrayOut(meta.tags)}`);
+  // Only written when present: a page without aliases keeps the exact byte
+  // layout it had before the field existed, so no unrelated page rewrites.
+  if (meta.aliases !== undefined && meta.aliases.length > 0) lines.push(`aliases: ${arrayOut(meta.aliases)}`);
   lines.push(
     `links: ${arrayOut(
       meta.links.map((link) => (link.relation === undefined || link.relation.length === 0 ? link.target : `${link.target} | ${link.relation}`)),
@@ -166,6 +169,8 @@ export function parsePage(text: string, path: string): WikiPage {
   };
   const url = scalars.get('url');
   if (url !== undefined && url.length > 0) meta.url = url;
+  const aliases = (arrays.get('aliases') ?? []).filter((entry) => entry.length > 0);
+  if (aliases.length > 0) meta.aliases = aliases;
   const obtained = scalars.get('obtained');
   if (obtained !== undefined && obtained.length > 0) meta.obtained = obtained;
   const supersededBy = scalars.get('superseded_by');

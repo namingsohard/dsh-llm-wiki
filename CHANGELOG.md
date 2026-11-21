@@ -1,0 +1,95 @@
+# Changelog
+
+All notable user-visible changes to `dsh-llm-wiki`. The format is a short
+summary per release: what changed, and what a user has to do about it. Design
+notes and evidence live in `docs/` (see `docs/release-0.5.0.md` for this
+release). Releases before 0.5.0 were not recorded in this file.
+
+## 0.5.0
+
+The release that closes "search found nothing → it went to the web → nothing was
+ever written back".
+
+### Added
+
+- **`wiki_capture`** — the one-call way to persist what the agent just learned:
+  `subject` + `gist` (+ the `url` it used) files the source card, the page
+  (`Summary` / `Details` / `Sources`), the `sources:` edge, tags and the
+  admission verdict, and returns a ≤220-byte receipt. Eight tools now.
+- **Capture debt** — the plugin tracks "this turn learned something outside the
+  wiki, the wiki did not cover it, and nothing was written back" and speaks only
+  then. Reads no longer pay the debt; only a write does.
+- **Two delivery channels** — a ≤160-character hint rides the very tool result
+  that created the debt (via `tools/post-execute`), and a ≤320-character
+  reminder is folded into the step where the answer is composed. The turn is
+  never extended, and both name `wiki_capture`.
+- **`wiki_search` answers `coverage: staged` and `coverage: evidence`** — a
+  pending proposal, or a source the acquisition journal recorded and nobody ever
+  wrote up, now shows up instead of sending the model to re-crawl. Every result
+  carries `pending_total` / `pending_note`.
+- **Acquisition journal** — `<wiki>/journal/YYYY-MM-DD.jsonl`: a URL, a title and
+  a ≤200-character snippet per material tool call, 90 days retained, pruned at
+  activation. A receipt of where material came from, never page text.
+- **New config keys** — `nudge` (`debt` | `off`, with `next-step` / `turn-end`
+  kept as aliases), `nudgeInline` (true), `nudgeSubagents` (true),
+  `refusalLatch` (2), `capturePolicy` (`stage`), `captureAdmission` (`implicit`),
+  `searchStaged` (true), `journal` (true), `journalMaxDays` (90),
+  `journalSnippetChars` (200), `debug` (false).
+- **`scripts/session-read.mjs` and `scripts/replay.mjs`** (`pnpm replay`) — decode
+  the harness's multi-frame zstd sessions and replay a whole corpus through the
+  debt tracker offline: `--latch`, `--limit`, `--json`, `--assert`, `--verbose`.
+
+### Changed
+
+- **Retrieval** — field weights are now title 4 / tags and aliases 3 / id 2 /
+  body 1; the optional frontmatter key `aliases:` is folded into the tags branch,
+  so the other script or romanization of a name is an identity term. `high` needs
+  two strong identity hits instead of one, and a `none` verdict ships at most 3
+  hits instead of 8. On the live wiki `调月梨音` went from `none/0.4` to
+  `high/13.8`.
+- **Resident prompt** — the `coverage low / none` line now names
+  `wiki_capture({subject, gist, url})` instead of the old two-step. Still under
+  the 1400-byte cap (1367).
+- **Write path** — `wiki_mutate` `update` gained an internal append mode
+  (`wiki_capture` appends a bullet to the page body instead of re-sending it).
+- **Host compatibility** — `scripts/compat/seams.mjs` also guards the
+  `dsh-tool-web` package, and DSH 0.2.2-rc.5 is recorded as a measured host. The
+  claim is unchanged: `engines.dsh: ">=0.2.1-rc.2"`, lower bound only.
+
+### Fixed
+
+- The nudge trigger no longer treats any wiki call as a visit, so the turns that
+  searched first and researched second — 23 of 23 in the recorded corpus — get
+  their reminder.
+- The reminder no longer suggests searching again; that sentence was being paid
+  off with one extra `wiki_search` and no write.
+- A second capture on a subject whose proposal is still pending extends that
+  proposal instead of silently overwriting the first gist.
+- With `approval: "off"` (no gate at all), `capturePolicy: "stage"` writes live
+  rather than parking a proposal nobody can approve.
+- **A refused write no longer counts as a capture.** `wiki_capture` under
+  `capturePolicy: "off"`, a rejected admission, a denied approval, a
+  `wiki_review action: "list"`, or any write that came back an error used to
+  clear the debt and end the turn silently. The tracker now reads the receipt:
+  nothing landed, nothing is paid, and the hint can fire on the next material
+  result.
+- **`nudgeSubagents: false` keeps the parent responsible.** A subagent that is
+  muted for its own good now hands its debt up to the family root, so delegated
+  research reaches the agent the user is talking to instead of disappearing.
+- **`wiki_inspect` on a damaged page** returns `{found: false, note}` instead of
+  throwing a parse error that carried an absolute host path.
+- The full reminder states the landing it can actually promise (`stages for
+  approval` / `asks once` / `writes straight to the wiki`) instead of always
+  assuming a staging gate.
+- The acquisition journal keeps every source of a long research turn; it used to
+  stop at 24 per turn and silently drop the rest.
+
+### Migration
+
+- Page format unchanged; only the optional `aliases:` key is new, and pages
+  without it behave as before.
+- `staging/`, `wiki_review` and every existing config key are unchanged;
+  `nudge: "next-step"` still works and resolves to `debt`. Set
+  `nudgeInline: false` to keep 0.4's single-channel delivery.
+- `wiki_capture` is a new tool: reload the plugin (restart DSH Desktop) after
+  upgrading. Nothing was renamed or removed.

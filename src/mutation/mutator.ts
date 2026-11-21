@@ -127,6 +127,32 @@ function describeLinks(links: readonly WikiLink[]): string {
   return links.map((link) => (link.relation === undefined ? `"${link.target}"` : `"${link.target}" (${link.relation})`)).join(', ');
 }
 
+/**
+ * A mutation op with the write path's internal append switch.
+ *
+ * `body` normally replaces the page body wholesale, which is right for a model
+ * that just read the page and wrong for a capture: `wiki_capture` has a gist,
+ * not a page, and asking it to re-emit the whole body is exactly the kind of
+ * expensive, lossy round-trip that made capturing rare. `append: true` says
+ * "join this text onto what is there, at apply time" — so a page edited between
+ * staging and promotion keeps its edits.
+ *
+ * Deliberately NOT part of the model-facing `wiki_mutate` schema (an extra
+ * property there would be paid for on every call by every task); only
+ * `wiki_capture` sets it, and `types.ts` stays the contract it was.
+ */
+export interface AppendOp extends MutationOp {
+  append?: boolean;
+}
+
+/** One blank line, then the block, as the body's new tail. */
+function appendBlock(existing: string, addition: string): string {
+  const head = existing.trimEnd();
+  const tail = addition.trim();
+  if (tail.length === 0) return head;
+  return head.length === 0 ? tail : `${head}\n\n${tail}`;
+}
+
 export class Mutator {
   private readonly store: WikiStore;
   private readonly config: WikiConfig;
@@ -409,7 +435,9 @@ export class Mutator {
 
     const body = op.body !== undefined ? textValue(op.body, 'body', false) : undefined;
     if (op.body !== undefined && body === undefined) throw new Error('body must be a string');
-    if (body !== undefined) this.checkBodySize(id, body);
+    const appended = body !== undefined && (op as AppendOp).append === true;
+    const nextBody = body === undefined ? page.body : appended ? appendBlock(page.body, body) : body.trimEnd() + '\n';
+    if (body !== undefined) this.checkBodySize(id, nextBody);
     const title = op.title !== undefined ? (textValue(op.title, 'title', false) as string) : undefined;
     const addedLinks = op.links !== undefined ? parseLinkEntries(op.links, id) : [];
     const refused = this.checkTargets(id, unionLinks(page.links, addedLinks), scope);
@@ -421,7 +449,7 @@ export class Mutator {
     const updated: WikiPage = {
       ...page,
       title: title ?? page.title,
-      body: body !== undefined ? body.trimEnd() + '\n' : page.body,
+      body: nextBody,
       status: op.status ?? page.status,
       tags: op.tags !== undefined ? unionList(page.tags, op.tags) : page.tags,
       links: op.links !== undefined ? unionLinks(page.links, addedLinks) : page.links,

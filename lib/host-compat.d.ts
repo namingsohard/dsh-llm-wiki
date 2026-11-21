@@ -19,7 +19,16 @@
  *
  * @module
  */
-/** The harness release this plugin was last composed against, kept in step with `engines.dsh`. */
+/**
+ * The harness release this plugin was last composed against, kept in step with
+ * `engines.dsh`.
+ *
+ * Pinned to the **floor** of the range, not to the newest host audited: the notice
+ * exists to say "you are on a release nobody vouched for", and every host at or
+ * above the floor is vouched for by the range alone. So auditing 0.2.2-rc.5 (see
+ * `MEASURED_HOSTS`) does not move this constant — only raising the floor does, and
+ * `test/compat.test.ts` asserts the two agree.
+ */
 export declare const COMPOSED_AGAINST_HOST = "0.2.1-rc.2";
 /** Just enough of a Cordis context to ask for a service; tests pass a stub. */
 export interface HostProbeContext {

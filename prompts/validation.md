@@ -25,6 +25,13 @@ Fixing findings goes through `wiki_mutate` (the linter never edits):
   it actually grounded, or accept that it was saved for nothing.
 - oversize → split into two linked pages.
 
+An `evidence` hit in `wiki_search` is the same defect one layer earlier: the
+acquisition journal recorded that this material was fetched and no page ever
+distilled it. Those records carry `used: true` once a capture has filed them, and
+are then dropped from the `evidence[]` surface — so `evidence` going quiet is a
+fair signal that the acquisition was paid off, and a lint sweep is not needed to
+prove it. Do not cite a journal record as knowledge; capture it first.
+
 Reading the graph, when a finding is about connectivity rather than content:
 `wiki_inspect` answers "is this page wired in?" (`backlinks` with their
 relations, `dangling`, `candidate_links`), and the sidebar reader shows the same

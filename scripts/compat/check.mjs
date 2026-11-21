@@ -13,6 +13,9 @@
 //                separated out, and every changed line shown.
 //   4. SEAMS     the exact declaration text this plugin depends on, compared
 //                byte-for-byte with the baseline (seams.mjs holds the table).
+//                Plus the two halves a text comparison cannot express: what must
+//                stay ABSENT (a web tool that concluded the turn would drop the
+//                nudge), and the by-design state printed for the record only.
 //
 // A clean run says *nothing to do*: the range already covers the host, the host's
 // own gate loads the plugin, and no declaration this plugin reads has changed.
@@ -29,7 +32,7 @@ import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync 
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { satisfies } from 'semver';
-import { compareSeams, differingLines, dirOf, lineDiff, SEAMS } from './seams.mjs';
+import { ABSENCES, checkAbsences, compareSeams, differingLines, dirOf, lineDiff, observeSeams, SEAMS } from './seams.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..', '..');
@@ -185,6 +188,9 @@ for (const row of reworded) {
   console.log(`  DIFFERS  ${row.label} (${row.pkg})`);
   for (const hit of row.before.slice(0, 2)) console.log(`      - ${hit}`);
   for (const hit of row.after.slice(0, 2)) console.log(`      + ${hit}`);
+  // The line moved is not always the thing that changed; this is what was compared.
+  console.log(`      contract - ${row.beforeContract.split('\n').join('\n                 ').slice(0, 300)}`);
+  console.log(`               + ${row.afterContract.split('\n').join('\n                 ').slice(0, 300)}`);
   findings.push(`seam "${row.label}" (${row.pkg}) reads differently in dsh ${NEW}: check what the plugin assumes about it`);
 }
 for (const row of unreadable) {
@@ -197,6 +203,23 @@ for (const row of firstSeen) {
 }
 const checked = rows.length - unreadable.length;
 console.log(`  ${checked - vanished.length - reworded.length}/${checked} declarations read at both ends still read identically`);
+
+// ---- 4b. what has to stay absent --------------------------------------------------
+console.log(`\n## absences — ${ABSENCES.length} thing(s) whose appearance would be the finding`);
+for (const row of checkAbsences(BASELINE, NEW)) {
+  const from = row.from.length;
+  const to = row.to.length;
+  console.log(`  ${to === 0 ? 'ABSENT  ' : 'PRESENT '} ${row.label} (${row.pkg})${from !== to ? `  [${BASELINE}: ${from}]` : ''}`);
+  for (const hit of row.to.slice(0, 2)) console.log(`      ${hit.where}| ${hit.line}`);
+  if (to > 0) findings.push(`"${row.label}" (${row.pkg}) is present in dsh ${NEW}: what this plugin assumes is absent there, re-read the seam in .compat/ and the assumption in the plugin`);
+}
+
+// ---- 4c. by-design state, printed but never judged --------------------------------
+console.log(`\n## observed — seams that move by design (informational, never a finding here)`);
+for (const row of observeSeams(NEW)) {
+  console.log(`  ${row.hits.length === 0 ? 'absent  ' : 'present '} ${row.label} (${row.pkg})${row.hits.length ? ` ×${row.hits.length}` : ''}`);
+  for (const hit of row.hits.slice(0, 2)) console.log(`      ${hit.where}| ${hit.match.slice(0, 120)}`);
+}
 
 // ---- verdict -----------------------------------------------------------------------
 console.log(`\n## verdict`);

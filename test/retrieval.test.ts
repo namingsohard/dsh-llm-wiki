@@ -4,9 +4,9 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { WikiStore } from '../src/storage/markdown-store.js';
 import { expandNeighbors, searchWiki, tokenize, queryTokens, tokenWeight } from '../src/retrieval/grep-retriever.js';
-import { routeQuery, coverageFromScore, isTimeSensitive } from '../src/router/knowledge-router.js';
+import { routeQuery, coverageFromScore, effectiveHitLimit, withCoverage, isTimeSensitive, NONE_COVERAGE_LIMIT } from '../src/router/knowledge-router.js';
 import { slugifyTitle, sourceId, assertPageId } from '../src/storage/id-slug.js';
-import type { SearchHit, WikiPage } from '../src/types.js';
+import type { RouterDecision, SearchHit, WikiPage } from '../src/types.js';
 
 let root: string;
 let store: WikiStore;
@@ -110,6 +110,19 @@ describe('query-side tokens', () => {
     expect(tokenWeight('地')).toBeLessThan(tokenWeight('地图'));
     expect(tokenWeight('地图')).toBe(tokenWeight('planet'));
   });
+
+  // CJK has no spaces, so bigrams are cut with a blind sliding window and cross
+  // word boundaries: `不存在的东西` yields `在的` / `的东`, which then match
+  // unrelated prose. Function characters are the CJK stopwords that stop it.
+  it('drops CJK function characters and the bigrams built from them', () => {
+    const tokens = queryTokens('不存在的东西');
+    expect(tokens).toContain('东西');
+    for (const junk of ['在', '的', '在的', '的东']) expect(tokens).not.toContain(junk);
+    // Content still survives a function character next to it.
+    const normal = queryTokens('提示词的写法');
+    expect(normal).toContain('提示');
+    expect(normal).not.toContain('的写');
+  });
 });
 
 // The bug this guards: one shared word was enough for the router to send the
@@ -204,6 +217,24 @@ describe('searchWiki', () => {
     const second = await searchWiki(store, { query: 'zzzzquux', limit: 10, includeDeprecated: false, agingAfterDays: 90, staleAfterDays: 365 });
     expect(second.hits.map((h) => h.id)).toContain('brand-new-page');
   });
+
+  // A `none` verdict used to arrive with a full page of hits attached, each of
+  // them a single incidental Han character. The verdict and the payload
+  // contradicted each other, and the payload cost ~1500 tokens to say "nothing".
+  it('ships at most three hits when the verdict is none, and the full limit when not', async () => {
+    for (let i = 1; i <= 6; i++) {
+      await store.writePage(page({ id: `monthly-${i}`, title: `Report ${i}`, body: `${i} 月 的观测记录。`, path: join(root, 'concepts', `monthly-${i}.md`) }));
+    }
+    const options = { limit: 8, includeDeprecated: false, agingAfterDays: 90, staleAfterDays: 365 };
+    // Only one body character shared with the query: hits exist, coverage is none.
+    const none = await searchWiki(store, { ...options, query: '调月梨音' });
+    expect(none.hits).toHaveLength(NONE_COVERAGE_LIMIT);
+    expect(routeQuery(none.hits, '调月梨音').coverage).toBe('none');
+    // The same corpus, a query it covers weakly but really: the limit is intact.
+    const low = await searchWiki(store, { ...options, query: '月 观测记录' });
+    expect(low.hits.length).toBeGreaterThan(NONE_COVERAGE_LIMIT);
+    expect(routeQuery(low.hits, '月 观测记录').coverage).not.toBe('none');
+  });
 });
 
 describe('knowledge router', () => {
@@ -243,6 +274,15 @@ describe('knowledge router', () => {
     expect(coverageFromScore(10, { matched: 6, total: 6, strong: 0 })).toBe('partial');
   });
 
+  // Regression, measured on the live 47-page corpus: `角色 设定` returned
+  // `high` — "No web search needed" — off a page about graphics cvars, on the
+  // strength of one identity term (strong 1.8). Two is the line.
+  it('one identity term is not enough for high coverage', () => {
+    expect(coverageFromScore(8, { matched: 2.6, total: 3.6, strong: 1.8 })).toBe('partial');
+    // The same score with two identity terms is a genuine hit and stays high.
+    expect(coverageFromScore(8, { matched: 2.6, total: 3.6, strong: 2.4 })).toBe('high');
+  });
+
   it('reports high when the query is fully covered in the title', () => {
     const decision = routeQuery([hit(14, 'fresh', { matched: 2, total: 2, strong: 2 })], 'context compaction');
     expect(decision.coverage).toBe('high');
@@ -277,7 +317,68 @@ describe('knowledge router', () => {
     const decision = routeQuery([], 'anything');
     expect(decision.coverage).toBe('none');
     expect(decision.needWeb).toBe(true);
-    expect(decision.advice).toContain('wiki_source_save');
+    // 0.5: the advice names the one-call path, not the two-step it replaced.
+    expect(decision.advice).toContain('wiki_capture');
+    expect(decision.nextStep).toContain('wiki_capture');
+    // The advice must not leave the door open for "so which of these do I read?"
+    expect(decision.advice).toContain('no hits worth reading');
+  });
+
+  // Cost control: on `none` the payload used to ship `limit` records the
+  // verdict had just called irrelevant (~1411 of ~1519 tokens).
+  it('ships only three hits when the verdict is none', () => {
+    expect(effectiveHitLimit(8, 'none')).toBe(3);
+    expect(effectiveHitLimit(8, 'low')).toBe(8);
+    expect(effectiveHitLimit(8, 'high')).toBe(8);
+    // Never raises a limit the caller chose.
+    expect(effectiveHitLimit(2, 'none')).toBe(2);
+  });
+
+  it('keeps the caller limit for a low verdict', () => {
+    expect(effectiveHitLimit(NONE_COVERAGE_LIMIT + 5, 'partial')).toBe(NONE_COVERAGE_LIMIT + 5);
+  });
+
+  describe('withCoverage', () => {
+    const base = (): RouterDecision => routeQuery([hit(14, 'fresh', { matched: 2, total: 2, strong: 2 })], 'context compaction');
+
+    it('relabels the verdict and re-derives the use/need pair', () => {
+      const staged = withCoverage(base(), 'staged');
+      expect(staged.coverage).toBe('staged');
+      // A pending proposal is not readable knowledge.
+      expect(staged.useWiki).toBe(false);
+      expect(staged.needWeb).toBe(true);
+      // And it no longer claims the wiki answers the question.
+      expect(staged.advice).not.toContain('Wiki covers this well');
+      expect(staged.advice).toContain('staging');
+      expect(staged.nextStep).toContain('promote');
+      expect(staged.guideTopic).toBe('mutation');
+      // The evidence that led there travels with the decision.
+      expect(staged.topHit?.id).toBe('x');
+    });
+
+    it('annotates evidence without inventing a page to read', () => {
+      const evidence = withCoverage(base(), 'evidence');
+      expect(evidence.coverage).toBe('evidence');
+      expect(evidence.useWiki).toBe(false);
+      expect(evidence.nextStep).toContain('wiki_capture');
+      expect(evidence.guideTopic).toBe('extraction');
+    });
+
+    it('lets the caller override fields, but not the bucket itself', () => {
+      const patched = withCoverage(base(), 'staged', { advice: 'custom advice', needWeb: false, useWiki: true, coverage: 'high' });
+      expect(patched.coverage).toBe('staged');
+      expect(patched.advice).toBe('custom advice');
+      expect(patched.needWeb).toBe(false);
+      expect(patched.useWiki).toBe(true);
+    });
+
+    it('keeps the original advice when re-labelling to a normal bucket', () => {
+      const lowered = withCoverage(base(), 'none');
+      expect(lowered.coverage).toBe('none');
+      expect(lowered.useWiki).toBe(false);
+      expect(lowered.needWeb).toBe(true);
+      expect(lowered.advice).toContain('wiki_capture');
+    });
   });
 
   // Regression: JS \b only counts [A-Za-z0-9_] as word characters, so the old

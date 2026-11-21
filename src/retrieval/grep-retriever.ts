@@ -1,6 +1,7 @@
 import type { MatchStats, PageKind, SearchHit, WikiPage } from '../types.js';
 import type { WikiStore, ParseFailure } from '../storage/markdown-store.js';
 import { freshnessOf, freshnessWeight } from './freshness.js';
+import { coverageVerdict, effectiveHitLimit } from '../router/knowledge-router.js';
 import type { GraphOptions } from '../graph/graph.js';
 import { KNOWLEDGE_EDGE_KINDS, WikiGraph } from '../graph/graph.js';
 
@@ -10,9 +11,10 @@ import { KNOWLEDGE_EDGE_KINDS, WikiGraph } from '../graph/graph.js';
  * explainable). BM25/embedding retrieval can replace this module later
  * without touching tool contracts.
  *
- * Scoring: per query token — title 4, tag 3, body 1, each scaled by the
- * token's specificity; an exact phrase match in title or body adds a bonus.
- * Status and freshness modulate the score; merged pages are never returned.
+ * Scoring: per query token — title 4, tags/aliases 3, id 2, body 1, each
+ * scaled by the token's specificity; an exact phrase match in title or body
+ * adds a bonus. Status and freshness modulate the score; merged pages are
+ * never returned.
  *
  * A score alone says how *loudly* a page matched, not how much of the question
  * it answers, so every hit also reports {@link MatchStats}: how many query
@@ -44,9 +46,35 @@ export function tokenize(text: string): string[] {
 /** Unique tokens preserving first-seen order — query side. */
 export function queryTokens(query: string): string[] {
   const all = [...new Set(tokenize(query))];
-  const content = all.filter((token) => !STOPWORDS.has(token));
+  const content = all.filter((token) => !STOPWORDS.has(token) && !isCjkFunctionToken(token));
   // A query of pure function words still has to match on something.
   return content.length > 0 ? content : all;
+}
+
+/**
+ * Han/kana characters that carry grammar, not topic. The CJK analogue of
+ * {@link STOPWORDS}, and the fix for the measured noise class: bigrams are cut
+ * with a blind sliding window, so `不存在的东西` yields `在的` and `的东` —
+ * cross-word fragments that then match unrelated prose and manufactured a
+ * `partial 4.8` verdict from a page about something else entirely. Any token
+ * (unigram or bigram) built from these characters is dropped on the query side,
+ * which is page-independent and therefore cannot cost a genuine match in the
+ * title, tags or body of a page that actually says the thing.
+ *
+ * Deliberately conservative: only particles, conjunctions, pronouns,
+ * demonstratives and copulas. Content-looking characters that also appear in
+ * function usages (`在` as "exist", `为` as "act as") are included because the
+ * loss is one 0.4-weighted unigram on a query that still has its other terms.
+ */
+const CJK_FUNCTION_CHARS = new Set(
+  [...'的了在是和与及或也就都而把被让给对这那些之其我你他她它们呢吗吧着又很太更已并且则于么啊'].map((ch) => ch),
+);
+
+/** True for a one- or two-character token built from function characters. */
+function isCjkFunctionToken(token: string): boolean {
+  if (token.length > 2) return false;
+  for (const ch of token) if (CJK_FUNCTION_CHARS.has(ch)) return true;
+  return false;
 }
 
 /**
@@ -97,20 +125,35 @@ interface CachedCorpus {
   failures: ParseFailure[];
 }
 
+/**
+ * Field weights. Title is what the author named the page; tags and aliases are
+ * the same kind of authored identity, so they weigh the same; the id is a
+ * weaker handle (a slugified title, sometimes an opaque `p-1a2b3c4d`), so it
+ * sits below them; the body is where a term may merely be mentioned.
+ */
+const WEIGHT_TITLE = 4;
+const WEIGHT_TAGS = 3;
+const WEIGHT_ID = 2;
+const WEIGHT_BODY = 1;
+
 /** Score one page against a query; 0 means "not a hit". */
 export function scorePage(page: WikiPage, query: string, qTokens: string[], agingAfterDays: number, staleAfterDays: number): { score: number; freshness: SearchHit['freshness']; snippet: string; match: MatchStats } | undefined {
   if (page.status === 'merged') return undefined;
   const freshness = freshnessOf(page, agingAfterDays, staleAfterDays);
   const titleLower = page.title.toLowerCase();
-  const tagLower = page.tags.map((tag) => tag.toLowerCase());
+  // Tags and aliases are one field for scoring purposes: both are authored
+  // identity, and `aliases` exists precisely so the other scripts and
+  // romanizations of the same subject are matched like a tag.
+  const tagLower = [...page.tags, ...(page.aliases ?? [])].map((tag) => tag.toLowerCase());
+  const idLower = page.id.toLowerCase();
   const bodyLower = page.body.toLowerCase();
   const queryLower = query.trim().toLowerCase();
 
   let score = 0;
   // Weighted term accounting: `matched` is how much of the question this page
   // answers, `strong` how much of that came from the fields an author chooses
-  // (title/tags) rather than happened to contain. A page can score loudly on
-  // one incidental term; these two numbers are what says otherwise.
+  // (title, tags/aliases, id) rather than happened to contain. A page can score
+  // loudly on one incidental term; these two numbers are what says otherwise.
   let matched = 0;
   let strong = 0;
   let total = 0;
@@ -119,15 +162,22 @@ export function scorePage(page: WikiPage, query: string, qTokens: string[], agin
     const weight = tokenWeight(token);
     total += weight;
     if (titleLower.includes(token)) {
-      score += 4 * weight;
+      score += WEIGHT_TITLE * weight;
       matched += weight;
       strong += weight;
     } else if (tagLower.some((tag) => tag.includes(token))) {
-      score += 3 * weight;
+      score += WEIGHT_TAGS * weight;
+      matched += weight;
+      strong += weight;
+    } else if (idLower.includes(token)) {
+      // The handle, not the text: `tsukatsuki-rio` is a page id, and a session
+      // that types the name in Latin script used to score nothing at all even
+      // though the id spelled exactly what it typed.
+      score += WEIGHT_ID * weight;
       matched += weight;
       strong += weight;
     } else if (bodyLower.includes(token)) {
-      score += weight;
+      score += WEIGHT_BODY * weight;
       matched += weight;
       if (firstBodyToken.length === 0) firstBodyToken = token;
     }
@@ -280,7 +330,13 @@ export async function searchWiki(store: WikiStore, options: SearchOptions): Prom
     });
   }
   hits.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
-  const top = hits.slice(0, options.limit);
+  // Cost control, decided where the hits still are: a `none` verdict says in
+  // so many words that nothing here is worth reading, and handing over eight
+  // page records anyway cost ~1411 of a 1519-token payload that was pure
+  // waste. The caller's `limit` (config.searchLimit) is untouched — this only
+  // caps what an empty-of-signal result actually ships.
+  const coverage = coverageVerdict(hits, options.query);
+  const top = hits.slice(0, effectiveHitLimit(options.limit, coverage));
   const related =
     options.expand === undefined
       ? []

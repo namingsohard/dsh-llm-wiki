@@ -13,13 +13,14 @@ The design follows Andrej Karpathy's ["LLM Wiki"](https://gist.github.com/karpat
 ## Highlights
 
 - **Two layers.** A *Source Layer* of provenance cards (title + URL + date, never the page text) and a *Wiki Layer* of distilled concepts and entities under `~/.dsh/wiki/`.
-- **Seven tools + a compact prompt section.** `wiki_search`, `wiki_inspect`, `wiki_source_save`, `wiki_mutate`, `wiki_review`, `wiki_lint`, `wiki_guide`.
+- **Eight tools + a compact prompt section.** `wiki_search`, `wiki_inspect`, `wiki_capture`, `wiki_source_save`, `wiki_mutate`, `wiki_review`, `wiki_lint`, `wiki_guide`.
 - **Write gate.** Default `approval: staging`: proposals land in `<wiki>/staging/` with a rendered pitch; `wiki_review` puts them in front of you, and nothing is live until you approve. Declining a review discards the proposals it covered — the queue does not quietly accumulate.
-- **Admission Controller.** Every `create` must score `reusability / stability / novelty / abstraction`; transient facts are refused at proposal time, so the wiki never becomes a log dump.
+- **Admission Controller.** Every `create` must score `reusability / stability / novelty / abstraction`; transient facts are refused at proposal time, so the wiki never becomes a log dump. `wiki_capture` derives those scores from the evidence it was handed (`captureAdmission: implicit`) instead of asking the model to grade its own material; the controller still runs on the result.
 - **Incremental mutation.** `create / update / merge / link / deprecate` with minimal diffs; merges leave redirect stubs; nothing is deleted.
 - **Self-maintaining link graph.** Pages are nodes, frontmatter `links:` are edges — derived, never stored. Every write answers with what it did to the shape of the wiki: dangling edges on the pages it touched, corpus counts (edges / dangling / orphans / isolated), the same lint checks scoped to those pages, and candidate links nominated for them. The plugin nominates; only you write an edge.
-- **Knowledge Router.** Deterministic coverage verdicts (`none / low / partial / high`) with per-hit match evidence: reuse the wiki when it is covered, go to the web when it is not.
-- **Web-access nudge.** A turn that browsed the web without touching the wiki gets one reminder folded into the *next step's input* — the turn is never extended.
+- **Knowledge Router.** Deterministic coverage verdicts (`none / low / partial / high`, plus the two annotations `staged` and `evidence`) with per-hit match evidence: reuse the wiki when it is covered, go to the web when it is not — and *approve* or *write up* when the answer is a pending proposal or an acquisition the journal already recorded.
+- **Capture debt and a nudge that knows what it wants.** A turn that learned something outside the wiki while the wiki did not cover it, and wrote nothing back, gets one short hint attached to the very tool result that caused it plus one reminder folded into the step where the answer is composed. The turn is never extended, and both name one call: `wiki_capture`. After two ignored reminders the plugin stays quiet for the rest of the session.
+- **Acquisition journal.** Every link the agent actually read is recorded as a receipt (URL, title, ≤200-character snippet, 90 days) even when nothing is written up — so the next session knows the subject was researched, and can turn `coverage: evidence` into a page instead of re-crawling.
 - **Sidebar browser.** On hosts with a web surface, a read-only "Wiki memory" tab on the right Sidebar (tree, page reader, staged proposals).
 - **Zero runtime dependencies** beyond the settings schema; retrieval is CJK-aware keyword search, swappable for BM25/embeddings without touching tool contracts.
 
@@ -46,7 +47,7 @@ The claim this plugin makes on a host is one range: **`engines.dsh: ">=0.2.1-rc.
 
 A floor with no ceiling is a bet: every host that ships from here on loads this plugin on the strength of one comparison. That is exactly the trade being made — a harness release should cost nothing — and four things keep it from being a shrug:
 
-- **The floor is a host this plugin was composed against**, not a guess. The built plugin was composed with the published `0.2.1-rc.1` and `0.2.1-rc.2` packages (all seven tools registered and executed, prompt section and runtime-context snapshot assembled, the nudge folded into the next step), and the 28 host declarations it reads were compared line by line — the table below is the record of that, not the gate.
+- **The floor is a host this plugin was composed against**, not a guess. The built plugin was composed with the published `0.2.1-rc.1` and `0.2.1-rc.2` packages (every tool it then shipped registered and executed, prompt section and runtime-context snapshot assembled, the nudge folded into the next step), and the 28 host declarations it reads were compared line by line — the table below is the record of that, not the gate.
 - **`pnpm compat <version>` is the whole per-release routine.** It fetches the new host's official packages and answers four things: does the claim admit this host; what does **the gate that host itself ships** (sliced verbatim out of its bundle) say when it is run against this manifest, and did that gate's own source move; which files of the packages this plugin reads actually changed, with the release noise (version fields, the embedded commit hash) shown apart; and whether every seam declaration still reads byte-identically to the previous host. Exit 0 means nothing to do; anything else names the finding.
 - **The range cannot widen by accident.** `test/compat.test.ts` pins the exact string, asserts it still admits every measured host at or above the floor, asserts it stops below the floor, and asserts that it has *no* upper bound — so adding or removing a ceiling is always a visible edit rather than a surprise. Only bounds on exact versions are allowed: `*`, `>=x` and friends parse as "every host there is" and would load this plugin on a host it cannot work on.
 - **An unverified host says so in the log.** With no ceiling a newer harness loads silently, which is the point; `src/host-compat.ts` therefore asks the host which release it is (its `pluginPackages` service, else the manifest of any co-versioned `@deepseek-ai/dsh-*` package — never a copy under this plugin's own root, which is a pinned devDependency) and writes one line when the answer is not the release the floor was measured on, naming the command that would settle it. Every step degrades to silence, and silence means "assume compatible": a breadcrumb is never allowed to hold up activation.
@@ -58,18 +59,19 @@ A floor with no ceiling is a bet: every host that ships from here on loads this 
 | 0.2.0-rc.1 → 0.2.1-alpha.1 | rc.1, rc.2, alpha.1 | session format **v4**; no seam changes — the gate, the events, and the seats below are byte-identical to 0.1.7-rc.2 |
 | 0.2.1-rc.1 → 0.2.1-rc.2 | rc.1, rc.2 | session format **v4**; every seam re-checked on both artifacts (they differ only in version strings), one gate rule added — see below |
 | 0.2.1-rc.3 | rc.3 | the first host the range covered on its own: `pnpm compat` reported the gate source byte-identical and 28/28 seams still matching, so nothing was changed — the sidebar-right guide rework moved files this plugin reads nothing of |
+| 0.2.2-rc.5 | rc.5 | current desktop host; seams re-checked, `dsh-tool-web` now guarded too (its schema must keep *not* concluding the turn), session format still **v4** |
 
 What 0.1.7 changed for a plugin like this one, and what the code does about it (all still true on 0.2.x):
 
 - **Session format v4** retired the `{ kind: 'plugin', plugin: <name> }` message source: appending one is refused with *"format v4 message requires a producer-owned source kind"*, and the v3→v4 migration rewrites old rows of unknown producers to `plugin:<name>`. The nudge therefore signs its reminder as `plugin:dsh-llm-wiki` — valid on v4, valid on v3 (which only requires a non-empty `kind`), and identical to what its own pre-v4 reminders become after migration.
-- **Observation moved off the waterfall.** The turn counters now ride `tools/result` (an emit over the frozen outcome, listener failures contained by the harness) instead of `tools/post-execute`, so a wiki observer can never sit in the path of a tool decision. Folded `agent/pre-step` decisions are spread rather than rebuilt, so decision fields newer than this plugin survive.
+- **Observation moved off the waterfall.** The turn counters began riding `tools/result` (an emit over the frozen outcome, listener failures contained by the harness) instead of `tools/post-execute`, so a wiki observer could never sit in the path of a tool decision. Folded `agent/pre-step` decisions are spread rather than rebuilt, so decision fields newer than this plugin survive. *0.5 revisited this on purpose*: the capture-debt nudge observes on `tools/post-execute` again, because it is one of only two seams that add context without extending the turn — the hint has to arrive on the very tool result that created the debt. `tools/result` stays wired as a fallback observation channel for hosts that lack the post-execute seam.
 
 What 0.2.1-rc.1 changed, and what this plugin does about it:
 
 - **The gate learned `engines.dsh`.** `evaluatePluginCompatibility` now lets an own `engines.dsh` range decide alone, ignoring `peerDependencies` entirely, and the mismatch diagnostic renamed `peerDependencies` to `requirements`. This plugin takes that route (above), with the string pinned in `test/compat.test.ts` and `pnpm compat` as the way to keep it honest. Note what the range is deliberately *not* written as: `^0.2.1-rc.2` desugars to `>=0.2.1-rc.2 <0.3.0-0`, so a caret would put an upper bound nobody wrote down into the manifest and quietly skip the plugin on `0.3.0` prereleases — and a hand-written `<0.3.0` admits every `0.3.0` prerelease, because `includePrerelease: true` drops the usual prerelease guard. Both traps are invisible in the string, so the spelling is pinned rather than improvised.
 - **The runtime re-pointed its own pins**: cordis `~4.0.5` and Schemastery `3.18.5`, both already admitted by `^4.0.2` and `^3.18.4` here, and still one copy each in a profile.
 
-Everything else this plugin touches — `defineTool`, the `user-approval` request shape, `agent/pre-step`, `webServer.register`, `ctx.get('connection', false).requestRejection`, the sidebar-right tab seats, the client manifest — is declared identically across the whole range. On the 0.2.1-rc line that was not just read off the artifacts: the built plugin was composed against the published `0.2.1-rc.1` and `0.2.1-rc.2` packages, where all seven tools registered and executed, the prompt section and the runtime-context snapshot assembled, and the `tools/result` → `agent/pre-step` nudge folded its `plugin:dsh-llm-wiki` reminder. `test/compat.test.ts` fails if the manifest and this contract drift apart. Extending the claim is one edited constant (`HOST_RANGE`, mirrored into `engines.dsh`) after a `pnpm compat <version>` run that says what moved — not a manifest edit per release.
+Everything else this plugin touches — `defineTool`, the `user-approval` request shape, `agent/pre-step`, `webServer.register`, `ctx.get('connection', false).requestRejection`, the sidebar-right tab seats, the client manifest — is declared identically across the whole range. On the 0.2.1-rc line that was not just read off the artifacts: the built plugin was composed against the published `0.2.1-rc.1` and `0.2.1-rc.2` packages, where every tool it then shipped registered and executed, the prompt section and the runtime-context snapshot assembled, and the `tools/result` → `agent/pre-step` nudge folded its `plugin:dsh-llm-wiki` reminder. `test/compat.test.ts` fails if the manifest and this contract drift apart. Extending the claim is one edited constant (`HOST_RANGE`, mirrored into `engines.dsh`) after a `pnpm compat <version>` run that says what moved — not a manifest edit per release.
 
 ## Configuration
 
@@ -90,7 +92,18 @@ wiki:
   mutationLog: true
   approval: staging           # staging | inline | off
   maxStagedBytes: 65536       # per-proposal cap; oversized bodies are refused
-  nudge: next-step            # next-step | off
+  # capture loop
+  nudge: debt                 # debt | off ("next-step" / "turn-end" accepted as aliases)
+  nudgeInline: true           # also attach the short hint to the tool result that created the debt
+  nudgeSubagents: true        # track debt for subagents too, not only the parent turn
+  refusalLatch: 2             # stay quiet for the session after N ignored reminders (0 = never latch)
+  capturePolicy: stage        # what wiki_capture does: stage | inline | off
+  captureAdmission: implicit  # implicit = derive the four scores from the evidence | scored
+  searchStaged: true          # let wiki_search report pending proposals as coverage "staged"
+  journal: true               # record every external acquisition in <wiki>/journal/
+  journalMaxDays: 90          # days of journal to keep
+  journalSnippetChars: 200    # per-record snippet cap
+  debug: false                # log every capture-debt decision (fire or suppress, and why)
   # link graph
   linkTargetCheck: warn       # warn | strict | off — a link to a page that does not exist
   linkSuggest: true           # nominate candidate links for a page being written
@@ -101,6 +114,18 @@ wiki:
   graphExpansion: false       # append one-hop neighbours to wiki_search as `related`
   graphExpansionLimit: 3
 ```
+
+## How capture works
+
+Writing to the wiki is where agents stop paying attention, so 0.5 makes it one cheap call and makes "not writing" a state the plugin itself notices.
+
+**The one-call path.** `wiki_capture({ subject, gist, url })` is the default way to persist something: the subject becomes the page title and id, the gist becomes `## Summary`, and the URL becomes a deduplicated source card cited in `## Sources`. Everything else — the body template, the `sources:` edge, the admission scores (`captureAdmission: implicit` derives them from the evidence), the page id — is filled in deterministically, with no model call on the write path. Pass `page_id` (or a subject that already has a page) and the gist is *appended* as one bullet instead of replacing the body. The receipt is one compact line: what was captured, how many proposals are waiting, whether it is live, and whether `wiki_search` can already see it. `wiki_mutate` remains the fine-grained tool for full bodies, merges, links, deprecation and explicit scores.
+
+**The approval loop.** With the default `approval: staging`, a capture lands in `<wiki>/staging/` with a rendered pitch; nothing is live until you approve it with `wiki_review`. Until then, `wiki_search` answers `coverage: staged` (with `pending_total` and a `pending_note`) rather than `none`, so the agent's next move is "ask the user to approve this", not "crawl the web again". Approve, and the same query answers `high`. Decline, and the proposals it covered are discarded.
+
+**The debt it takes to get there.** A turn owes the wiki a capture when the wiki did not cover the subject (any verdict other than `high`, or no search at all), at least one external material tool ran (`web_search`, `web_fetch`, MCP browser tools, anything that renders a `web` card), and nothing was written back. Reads never pay that debt — a `wiki_search` returning `coverage: none` is evidence the debt is being created, not that it was settled. The plugin then delivers at most one hint on the tool result that caused it (≤160 characters) and one reminder before the answer (≤320 characters), once per turn per parent-and-subagent family, and stays silent for the rest of the session after `refusalLatch` ignored reminders.
+
+**When nothing is written at all.** The acquisition journal keeps a receipt of every external source the agent read, so a later search returns `coverage: evidence` with the URL that was already fetched, and the suggested next step is `wiki_capture` with that URL.
 
 ## The link graph
 
@@ -133,17 +158,18 @@ src/
 ├── retrieval/                freshness buckets + CJK-aware keyword retriever
 ├── router/                   coverage verdict: reuse the wiki or go acquire
 ├── graph/                    derived link graph + neighbour nomination
+├── capture/                  capture debt, acquisition journal, replay core
 ├── mutation/                 admission, review pitches, the five ops
 ├── browser/                  read-only /wiki/* routes for the sidebar browser
 ├── validator/                lint: duplicates, broken links, stale, orphans
-├── hooks/                    web-access nudge
-└── tools/                    the seven model-facing tools
+├── hooks/                    capture-debt nudge (post-execute + pre-step)
+└── tools/                    the eight model-facing tools
 client/wiki-client.js         hand-written browser bundle (sidebar Wiki tab)
 prompts/                      router / extraction / mutation / validation playbooks
-test/                         vitest suites (179 tests, incl. the host-compatibility contract)
+test/                         vitest suites (307 tests, incl. the host-compatibility contract)
 ```
 
-Deep design notes (why link-only sources, why the resident prompt is byte-stable, why the nudge rides the next step) live in `DSH-Wiki_Project_Blueprint.md` and the playbooks under `prompts/`.
+Deep design notes (why link-only sources, why the resident prompt is byte-stable, why the nudge rides the tool result and the pre-step rather than the turn boundary) live in `DSH-Wiki_Project_Blueprint.md` and the playbooks under `prompts/`. Per-release notes are in [`CHANGELOG.md`](CHANGELOG.md); [`docs/release-0.5.0.md`](docs/release-0.5.0.md) is the long form of the capture-loop release, with the evidence behind it archived in [`docs/audit-0.4/`](docs/audit-0.4/README.md).
 
 ## Development
 
@@ -151,10 +177,14 @@ Deep design notes (why link-only sources, why the resident prompt is byte-stable
 pnpm install
 pnpm build        # tsc -> lib/ (committed; DSH loads it directly)
 pnpm typecheck
-pnpm test         # vitest, 179 tests
+pnpm test         # vitest, 307 tests
 pnpm smoke        # end-to-end passes against the built artifact
+pnpm replay       # replay recorded sessions through the capture-debt tracker
 pnpm prompt:size  # guard the resident-prompt byte budget
+pnpm compat <ver> # what a new host release means for this plugin (needs network)
 ```
+
+`scripts/verify/*.mjs` are the adversarial suites written for 0.5.0 (230 assertions: a real wiki root end to end, hostile input at the edges, the seams as the harness really invokes them, the resource surface, and a per-round delta suite). They are plain `node` scripts against the built `lib/`, not vitest files, because they need whole activations and per-case fake hosts; run one with `node scripts/verify/hooks.mjs`. They found two defects the vitest suite could not see, so treat them as the second net after `pnpm test`, not as scratch. The write-ups are in [`docs/audit-0.5/`](docs/audit-0.5/).
 
 `pnpm-workspace.yaml` pins `nodeLinker: hoisted`. The harness `import()`s `lib/index.js` from outside this tree, and `pnpm smoke` does the same; the default isolated layout hides the harness peers behind junctions Node's ESM resolver will not walk back out of, so a flat tree is what makes the built artifact loadable the way the host loads it.
 

@@ -1,163 +1,119 @@
-import type { WikiNudgeMode } from '../config.js';
+import type { WikiConfig, WikiNudgeMode } from '../config.js';
 import type { WikiPromptStats } from '../prompt.js';
+import type { AcquisitionJournal } from '../capture/journal.js';
+import { type DebtSnapshot, type DebtTracker } from '../capture/debt.js';
 /**
- * The web-access nudge: when a turn goes to the web without involving the
- * wiki, fold one reminder into the **next step's input** — before the model
- * composes the answer it owes the user.
- *
- * Why the next step. The resident prompt already says "wiki-first", and a
- * prompt is the weakest constraint in the system: under load the model skips
- * it. This module is the enforcement a prompt cannot be. It listens on
- * `tools/result` to observe what the turn did (an emit: never blocking, never
- * rewriting, and the harness contains a throwing listener), and on
- * `agent/pre-step`, whose `enter` decision carries the messages about to be
- * handed to the model. Appending there is what the official context-injecting
- * plugins do, it costs no extra step, and the turn is never extended — so the
- * user-facing answer stays the last message of the turn. The placement is
- * natural: every web tool call is followed by another step (only a tool
- * declaring `concludesTurn` ends a turn early, and `web_search` / `web_fetch` do
- * not), and that step is exactly where the model reads the results and starts
- * composing.
- *
- * Why not the turn boundary. The previous design listened on
- * `agent/turn-stopping` and delivered with `agent.steer()`. That fires *after*
- * the answer has been generated and appended, and the loop re-checks the
- * next-step inbox before breaking, so the steer necessarily bought one more
- * step — which made bookkeeping prose ("saved it to the wiki, awaiting your
- * review") the final message of the turn and pushed the real answer off the
- * last screen. Reverted per ticket WIKI-NUDGE-1; do not reintroduce it.
- * `agent.inject()` is no escape either: it writes to the same `nextStep`
- * inbox the loop re-checks, so it extends the turn exactly the same way.
- *
- * Why not after every web call. Research happens in bursts: a task may fire a
- * dozen searches in its opening minutes. Reminding after each one spends the
- * model's attention on the same sentence twelve times. What actually matters
- * is that the knowledge gets written eventually, so one reminder per turn,
- * placed where the model still has steps left to act, covers the whole burst.
- *
- * Host compatibility (the versions `package.json` peers admit): `tools/result`,
- * `agent/pre-step`, `subagent/start` and the `{ id, role, content, source }`
- * message shape are declared identically from 0.1.5-rc.1 through 0.2.1-rc.2, so
- * this module needs no version branching — with one exception, the message
- * `source`, which session format v4 tightened; see {@link NUDGE_SOURCE_KIND}.
- *
- * Position in the pre-step waterfall: we `await next()` first and append to
- * the decision the listeners behind us produced. They keep the power to veto
- * or rewrite the step; we only ever add to their result and they do not see
- * our message. Folding the other way round would be equally legal, just
- * silent in the other direction.
- *
- * @module dsh-llm-wiki/hooks/wiki-nudge
- */
-/** Any wiki tool call counts: the wiki was part of the turn, however it was used. */
-export declare const WIKI_TOOL_NAMES: readonly string[];
-/** Tools that mean "the answer came from outside the wiki". */
-export declare const WEB_TOOL_NAMES: readonly string[];
-/**
- * The durable producer kind stamped on every reminder.
- *
- * Session format v4 (`dsh` 0.1.7-alpha.1 and later) retired the
- * `{ kind: 'plugin', plugin: <name> }` wrapper: `dsh-session-format-v3-to-v4`
- * refuses it on the append path — "format v4 message requires a producer-owned
- * source kind" — and lifts legacy rows of producers it does not know to
- * `plugin:<name>`. So `plugin:dsh-llm-wiki` is what v4 wants *and* what our own
- * pre-v4 reminders become when a host migrates a session, which keeps old and
- * new rows attributed identically. The v3 hosts in the supported range
- * (0.1.5-rc.1 … 0.1.6-alpha.2) only require a non-empty `kind` string on a
- * `user/message`, so this single spelling is valid across the whole range.
+ * The message source this module publishes. Session format v4 (dsh 0.1.7+)
+ * rejects the retired `{ kind: 'plugin' }` wrapper with "format v4 message
+ * requires a producer-owned source kind", so the kind names the producer.
  */
 export declare const NUDGE_SOURCE_KIND = "plugin:dsh-llm-wiki";
-/**
- * The message shape the harness accepts in `agent/pre-step`'s `enter.messages`
- * — `{ id, role, content, source }`, built structurally because the harness
- * module that mints these (`@deepseek-ai/dsh-llm`) is not a dependency of this
- * plugin. The bundled `dsh-repeat-tool-reminder` plugin carries its own copy of
- * the same helper. `source.kind` + `form: 'notice'` is what makes the reminder a
- * plugin-signed notice in the UI rather than a fake user turn.
- */
+/** Summary line the session UI shows for one notice. */
+export declare const NUDGE_SUMMARY = "wiki capture debt";
+/** A message this module can fold into the model's input. */
 export interface NudgeMessage {
-    readonly id: string;
-    readonly role: 'user';
-    readonly content: readonly {
-        readonly type: 'text';
-        readonly text: string;
+    id: string;
+    role: 'user';
+    content: readonly {
+        type: 'text';
+        text: string;
     }[];
-    /** Producer attribution — see {@link NUDGE_SOURCE_KIND} for why `kind` is not `'plugin'`. */
-    readonly source: {
-        readonly kind: string;
-        readonly form: 'notice';
-        readonly summary: string;
+    source: {
+        kind: string;
+        form?: 'notice';
+        summary?: string;
     };
 }
-/** The part of an `Agent` this module touches. */
+/** The part of an `Agent` this module reads (`parentSessionId` is runtime-only). */
 export interface NudgeAgent {
-    readonly id: string;
+    id: string;
+    parentSessionId?: string;
 }
-/** Minimal logger surface (matches the Cordis `ctx.logger` shape we use). */
-export interface NudgeLogger {
-    info?: (message: string, ...args: unknown[]) => void;
-    warn?: (message: string, ...args: unknown[]) => void;
+/** `agent/pre-step`'s decision, as far as this module touches it. */
+export type EnterDecision = {
+    kind: 'reject';
+} | {
+    kind: 'enter';
+    messages: NudgeMessage[];
+    startsRequestSeries?: true;
+};
+/** `tools/post-execute`'s decision, as far as this module touches it. */
+export interface ToolDecision {
+    readonly kind: string;
+    readonly additionalContexts?: readonly NudgeMessage[];
 }
-interface ToolResultPayload {
-    readonly name?: unknown;
-    readonly agent?: unknown;
-}
-interface TurnPayload {
-    readonly agent?: unknown;
-    readonly turn?: unknown;
-}
-/** The `agent/pre-step` decision shape this module folds context into. */
-export interface EnterDecision {
-    readonly kind: 'reject' | 'enter';
-    readonly messages?: readonly NudgeMessage[];
-    readonly startsRequestSeries?: true;
-}
-/** Test seam: the observable counters for one agent. */
-export interface WatchSnapshot {
-    turn: number;
-    web: number;
-    wiki: boolean;
-    nudgedTurn: number;
-}
-export interface NudgeWatcherOptions {
-    stats: WikiPromptStats;
-    logger?: NudgeLogger | undefined;
-    /** Agents to leave alone (subagents: their parent gets nudged anyway). */
-    excluded?: WeakSet<object>;
-}
-export interface NudgeWatcher {
-    /**
-     * `agent/pre-step`: rearm the counters when the turn changes, then fold the
-     * reminder (when one is owed) into the downstream `enter` decision. Returns
-     * the decision to hand back to the harness — unchanged when there is nothing
-     * to add, so other listeners' decisions are never disturbed.
-     */
-    onPreStep(payload: TurnPayload | undefined, downstream: EnterDecision | undefined): EnterDecision | undefined;
-    /** `tools/result`: record which side of the fence this call was on. */
-    onToolResult(exec: ToolResultPayload | undefined): void;
-    /** Inspect the counters for one agent (tests and diagnostics). */
-    peek(agent: NudgeAgent): WatchSnapshot | undefined;
-}
-/** Render the reminder the model receives as a plugin-sourced user message. */
-export declare function renderNudge(webCalls: number, stats: WikiPromptStats): string;
-/**
- * Build the per-agent turn tracker. Both handlers are total: a malformed
- * payload, a missing agent, or a missing/foreign downstream decision degrades
- * to passing the downstream through untouched, because these run inside the
- * step loop where a throw would cost the user their turn.
- */
-export declare function createNudgeWatcher(options: NudgeWatcherOptions): NudgeWatcher;
 /** The plugin-side surface the hook needs from the Cordis context. */
 export interface NudgeHost {
     on?(event: string, handler: (...args: any[]) => unknown): (() => void) | void;
     get?(name: string, strict?: boolean): unknown;
     logger?: NudgeLogger | undefined;
 }
+export interface NudgeLogger {
+    info?(message: string, ...args: unknown[]): void;
+    warn?(message: string, ...args: unknown[]): void;
+}
+/** Optional collaborators the 0.5 hook reads (the journal is recorded here). */
+export interface NudgeDeps {
+    journal?: AcquisitionJournal;
+}
+/** The switches this module obeys, taken from the resolved plugin config. */
+export interface NudgeSwitches {
+    nudge?: WikiNudgeMode;
+    nudgeInline?: boolean;
+    nudgeSubagents?: boolean;
+    refusalLatch?: number;
+    debug?: boolean;
+    /** Read only to word the reminder honestly (see `landingOf`). */
+    capturePolicy?: 'stage' | 'inline' | 'off';
+    approval?: 'staging' | 'inline' | 'off';
+}
+export interface CaptureNudgeOptions {
+    /** Resolved plugin config (or just the mode, for a bare wiring). */
+    config: WikiNudgeMode | NudgeSwitches;
+    /** Live page/proposal counts, for the debug log only (the notices come from `debt.ts`). */
+    stats?: WikiPromptStats;
+    logger?: NudgeLogger | undefined;
+    journal?: AcquisitionJournal | undefined;
+    /** Look up a tool *definition*, so a web tool is recognised by what it renders. */
+    resolveTool?: ((name: string) => unknown) | undefined;
+    /** Injectable clock (tests). */
+    now?: (() => number) | undefined;
+    /** Bound on the call-id de-duplication set. */
+    maxCalls?: number;
+}
+/** The transport object: one method per seam, plus a read-only view for tests. */
+export interface CaptureNudge {
+    /** `subagent/start`: learn who a child belongs to (family de-dupe). */
+    onSubagentStart(info: unknown): void;
+    /** `tools/result`: fallback observation (no inline channel on this host). */
+    onToolResult(exec: unknown, result: unknown): void;
+    /** `tools/post-execute`: observe, and attach the inline hint to this result. */
+    onPostExecute(exec: unknown, result: unknown, downstream: ToolDecision): ToolDecision;
+    /** `agent/pre-step`: fold the full reminder into the step that is about to enter. */
+    onPreStep(payload: unknown, downstream: EnterDecision | undefined): EnterDecision | undefined;
+    /** Read-only debt view (tests, logs). */
+    snapshot(agentId: string): DebtSnapshot | undefined;
+    /** The whole tracker, for tests that assert on its semantics. */
+    readonly tracker: DebtTracker;
+}
 /**
- * Wire the watcher into the harness event seam. Returns a disposer. With
- * `mode: 'off'` no listener is registered at all, so a deployment that does
- * not want this behaviour pays nothing for it.
+ * Build the transport around one `DebtTracker`.
+ *
+ * Every seam is wrapped: a throwing listener would be contained by the harness,
+ * but a *silent* one is impossible to debug, so failures are logged through
+ * `logger.warn` and the seam degrades to "pass the downstream decision
+ * through" — never to a broken step loop.
  */
-export declare function registerNudgeHook(host: NudgeHost, mode: WikiNudgeMode, stats: WikiPromptStats): () => void;
-export {};
+export declare function createCaptureNudge(options: CaptureNudgeOptions): CaptureNudge;
+/**
+ * Wire the capture-debt nudge into the harness event seams. Returns a disposer.
+ *
+ * With `nudge: 'off'` no listener is registered at all, so a deployment that
+ * does not want this behaviour pays nothing for it.
+ *
+ * `config` accepts either the resolved `WikiConfig` (0.5: the tracker needs the
+ * latch size, the subagent switch, the inline switch and the debug flag) or a
+ * bare {@link WikiNudgeMode} string, so the older call shape keeps working.
+ */
+export declare function registerNudgeHook(host: NudgeHost, config: WikiNudgeMode | WikiConfig, stats: WikiPromptStats, deps?: NudgeDeps): () => void;
 //# sourceMappingURL=wiki-nudge.d.ts.map

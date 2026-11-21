@@ -2,6 +2,7 @@ import type { WikiConfig } from '../config.js';
 import type { WikiStore } from '../storage/markdown-store.js';
 import type { Mutator } from '../mutation/mutator.js';
 import { type WikiPromptStats } from '../prompt.js';
+import type { AcquisitionJournal } from '../capture/journal.js';
 /**
  * The seven model-facing tools: retrieval (`wiki_search`, `wiki_inspect`), the
  * Source Layer (`wiki_source_save`), the Mutation Engine (`wiki_mutate`), the
@@ -59,5 +60,13 @@ export interface WikiToolsHandle {
     /** Recompute page/pending counts after startup initialization or out-of-band edits. */
     refresh(): Promise<void>;
 }
-export declare function registerWikiTools(ctx: ToolsHost, store: WikiStore, mutator: Mutator, config: WikiConfig, stats?: WikiPromptStats): WikiToolsHandle;
+/**
+ * Optional collaborators the 0.5 tool set reads. Kept as a bag so the tool
+ * entry point stays stable while the capture layer grows.
+ */
+export interface WikiToolExtras {
+    /** The acquisition journal (`src/capture/journal.ts`); absent when `config.journal` is off. */
+    journal?: AcquisitionJournal;
+}
+export declare function registerWikiTools(ctx: ToolsHost, store: WikiStore, mutator: Mutator, config: WikiConfig, stats?: WikiPromptStats, extras?: WikiToolExtras): WikiToolsHandle;
 //# sourceMappingURL=wiki-tools.d.ts.map

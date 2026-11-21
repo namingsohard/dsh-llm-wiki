@@ -89,12 +89,13 @@ technical question likely to recur, call wiki_search and obey its verdict.
 - coverage high → wiki_inspect the top page, answer from it, cite its sources. No web round-trip.
 - coverage partial → only you can tell "same subject, thinner" from "shares a word". Judge the top hit:
   yours → inspect it, fill the gap, merge back (UPDATE / LINK). Not yours → CREATE its own page.
-- coverage low / none → web search as usual, then persist the gain: wiki_source_save records the
-  link (the wiki stores no page text), wiki_mutate writes what you learned from it (CREATE needs admission scores).
+- coverage low / none → web as usual, then persist it in ONE call: wiki_capture({subject, gist, url})
+  files the card, page and provenance (staged for approval). wiki_mutate / wiki_source_save for
+  fine-grained ops, scores, or a link-only card.
 - wiki_mutate returns the graph it changed: fix a \`dangling\` edge now, verify a \`candidate\` before writing it.
 
 An \`aging\` or \`stale\` top hit must be verified against a current source before you rely on it.
-Say which parts of a fused answer came from the wiki (page ids) and which are new.
+Say what came from the wiki (page ids) and what is new.
 Never delete: deprecate. Full playbooks: wiki_guide(topic = router | extraction | mutation | validation).`;
 
 function playbookUrl(name: string): URL {

@@ -1,11 +1,11 @@
 import { defineTool } from '@deepseek-ai/dsh-tools';
-import type { MutationOp, MutationResult, PageKind } from '../types.js';
+import type { MutationOp, MutationResult, PageKind, WikiPage } from '../types.js';
 import type { WikiApprovalMode, WikiConfig } from '../config.js';
 import { assertPageId, slugifyTitle, sourceId } from '../storage/id-slug.js';
 import type { WikiStore } from '../storage/markdown-store.js';
 import { StagingQueue, type StagedEntry } from '../storage/staging.js';
-import { searchWiki } from '../retrieval/grep-retriever.js';
-import { routeQuery } from '../router/knowledge-router.js';
+import { queryTokens, scorePage, searchWiki } from '../retrieval/grep-retriever.js';
+import { routeQuery, withCoverage } from '../router/knowledge-router.js';
 import type { Mutator } from '../mutation/mutator.js';
 import { describeGraph, type GraphFeedback } from '../mutation/mutator.js';
 import { WikiGraph, type DanglingEdge, type GraphStats } from '../graph/graph.js';
@@ -15,6 +15,8 @@ import { assertAdmissionScores, evaluateAdmission } from '../mutation/admission.
 import { clampInline, renderApprovalPitch, renderOpPitch, renderSourcePitch, type ApprovalLine } from '../mutation/pitch.js';
 import { GUIDE_TOPICS, observeStaging, observeWiki, readPlaybook, type WikiPromptStats } from '../prompt.js';
 import { lintWiki } from '../validator/wiki-linter.js';
+import type { AcquisitionJournal } from '../capture/journal.js';
+import { registerWikiCapture, type CaptureServices } from './wiki-capture.js';
 
 /**
  * The seven model-facing tools: retrieval (`wiki_search`, `wiki_inspect`), the
@@ -223,14 +225,96 @@ export interface WikiToolsHandle {
   refresh(): Promise<void>;
 }
 
+/**
+ * Optional collaborators the 0.5 tool set reads. Kept as a bag so the tool
+ * entry point stays stable while the capture layer grows.
+ */
+export interface WikiToolExtras {
+  /** The acquisition journal (`src/capture/journal.ts`); absent when `config.journal` is off. */
+  journal?: AcquisitionJournal;
+}
+
+/** A staged proposal, read as retrieval needs to see it: a page-shaped row. */
+interface StagedView {
+  id: string;
+  kind: PageKind;
+  title: string;
+  tags: string[];
+  body: string;
+  updated: string;
+}
+
+/**
+ * The page a pending proposal would become, or undefined when it is not page
+ * shaped (merge/link/deprecate ops carry no prose, so there is nothing to
+ * match). Staged material is scored with the same scorer as the corpus, so
+ * "matches" means the same thing on both sides of the gate.
+ */
+function stagedView(entry: StagedEntry): StagedView | undefined {
+  if (entry.type === 'source') {
+    const payload = entry.payload as { title?: unknown; url?: unknown };
+    const title = typeof payload.title === 'string' ? payload.title : '';
+    if (title.trim().length === 0) return undefined;
+    return { id: entry.id, kind: 'source', title, tags: [], body: typeof payload.url === 'string' ? payload.url : '', updated: entry.staged_at };
+  }
+  const op = entry.payload as MutationOp;
+  if (op.op !== 'create' && op.op !== 'update') return undefined;
+  const title = (op.title ?? '').trim();
+  const body = typeof op.body === 'string' ? op.body : '';
+  if (title.length === 0 && body.trim().length === 0) return undefined;
+  return {
+    id: op.id ?? slugifyTitle(title),
+    kind: op.kind === 'entity' ? 'entity' : 'concept',
+    title: title.length > 0 ? title : (op.id ?? ''),
+    tags: op.tags ?? [],
+    body,
+    updated: entry.staged_at,
+  };
+}
+
+/** One hit row as `wiki_search` returns it, live or staged. */
+type HitRow = {
+  id: string;
+  kind: string;
+  title: string;
+  status: string;
+  score: number;
+  match: { matched: number; total: number; strong: number };
+  freshness: string;
+  snippet: string;
+  updated: string;
+  staged?: boolean;
+};
+
+/** One journal record standing in for knowledge the wiki never filed. */
+interface EvidenceRow {
+  day: string;
+  url: string;
+  title: string;
+  snippet: string;
+  unconsumed: true;
+}
+
 export function registerWikiTools(
   ctx: ToolsHost,
   store: WikiStore,
   mutator: Mutator,
   config: WikiConfig,
   stats: WikiPromptStats = { pages: 0, pending: 0 },
+  extras: WikiToolExtras = {},
 ): WikiToolsHandle {
-  const staging = new StagingQueue(store.root);
+  // `config.journal` off means `extras.journal` is absent, and both the
+  // `evidence` coverage fallback and the capture bookkeeping simply stay home.
+  const journal = extras.journal;
+  // This is the queue every model-facing write goes through, so it is the one
+  // constructed with the write path's own rules: refuse a proposal that could
+  // not be applied (v0.4's "no body" reached the user and failed at promote),
+  // and record one audit line per proposal in `logs/`.
+  const staging = new StagingQueue(store.root, {
+    validate: true,
+    log: async (entry) => await store.appendLog([entry]),
+    logger: ctx.logger,
+  });
   const gated = config.approval !== 'off';
 
   /**
@@ -284,7 +368,7 @@ export function registerWikiTools(
     defineTool({
       name: 'wiki_search',
       description:
-        'Search the persistent agent wiki (semantic memory) BEFORE reaching for the web. Returns ranked hits plus a Knowledge Router verdict: coverage (none/low/partial/high), use_wiki, need_web, and advice. Wiki-first: reuse what is covered, fetch only what is missing. Coverage is a heuristic, not a verdict — each hit carries its match evidence (matched/total query terms, strong = title/tag hits); on partial, judge for yourself whether the top page is really your subject. Deprecated pages are excluded unless include_deprecated.',
+        'Search the persistent agent wiki (semantic memory) BEFORE reaching for the web. Returns ranked hits plus a Knowledge Router verdict: coverage (none/low/partial/high, plus staged = only a proposal in staging/ matches, evidence = only the acquisition journal matches), use_wiki, need_web, and advice. Wiki-first: reuse what is covered, fetch only what is missing. Coverage is a heuristic, not a verdict — each hit carries its match evidence (matched/total query terms, strong = hits in title, tags, aliases or id); on partial, judge for yourself whether the top page is really your subject. Deprecated pages are excluded unless include_deprecated.',
       parameters: {
         query: { type: 'string', required: true, description: 'Natural-language query; CJK and ASCII both tokenize.' },
         kind: { type: 'string', enum: ['concept', 'entity', 'source'], description: 'Restrict to one page class. Default: concept + entity (sources optional).' },
@@ -312,7 +396,7 @@ export function registerWikiTools(
                   match: {
                     type: 'object',
                     required: true,
-                    description: 'Coverage evidence behind `score`: weighted query terms matched (matched/total), and how many of those hit the title or tags (strong). Judge relevance from this and the snippet.',
+                    description: 'Coverage evidence behind `score`: weighted query terms matched (matched/total), and how many of those hit the title, tags, aliases or id (strong). Judge relevance from this and the snippet.',
                     additionalProperties: false,
                     properties: {
                       matched: { type: 'number', required: true },
@@ -323,16 +407,35 @@ export function registerWikiTools(
                   freshness: { type: 'string', required: true },
                   snippet: { type: 'string', required: true },
                   updated: { type: 'string', required: true },
+                  staged: { type: 'boolean', description: 'True when this row is a proposal waiting in staging/, not knowledge: it cannot be read or cited until the user approves it.' },
                 },
               },
             },
-            coverage: { type: 'string', required: true, description: 'none | low | partial | high.' },
+            coverage: { type: 'string', required: true, description: 'none | low | partial | high — plus staged (only a pending proposal matches) and evidence (only the acquisition journal matches).' },
             use_wiki: { type: 'boolean', required: true },
             need_web: { type: 'boolean', required: true },
             advice: { type: 'string', required: true },
             next_step: { type: 'string', required: true, description: 'The concrete call(s) this verdict points at; on partial it branches on your judgement of the top hit.' },
             guide_topic: { type: 'string', required: true, description: 'wiki_guide topic holding the detail this verdict needs.' },
             total_pages: { type: 'integer', required: true },
+            pending_total: { type: 'integer', required: true, description: 'Proposals waiting in staging/.' },
+            pending_note: { type: 'string', required: true, description: 'One line about the pending proposals; empty when there are none.' },
+            evidence: {
+              type: 'array',
+              required: true,
+              description: 'Material the acquisition journal recorded as fetched for this query and never written up (coverage "evidence"). Not knowledge: do not quote it as the wiki\'s answer.',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  day: { type: 'string', required: true, description: 'UTC day the material was obtained.' },
+                  url: { type: 'string', required: true },
+                  title: { type: 'string', required: true },
+                  snippet: { type: 'string', required: true },
+                  unconsumed: { type: 'boolean', required: true, description: 'Always true here: a record marked used is no longer reported.' },
+                },
+              },
+            },
             related: {
               type: 'array',
               required: true,
@@ -373,20 +476,83 @@ export function registerWikiTools(
           staleAfterDays: config.staleAfterDays,
           ...(config.graphExpansion ? { expand: { limit: config.graphExpansionLimit, graph: graphOptionsOf(config) } } : {}),
         });
-        const decision = routeQuery(result.hits, args.query);
+        // The verdict is computed from what is live, before anything below is
+        // appended: a proposal or a journal receipt must never make the wiki look
+        // more covered than it is (invariant 2 of `coverageVerdict`).
+        let decision = routeQuery(result.hits, args.query);
         await refreshCounts(store, staging, stats, ctx.logger);
+        const pendingTotal = stats.pending;
+        const thin = decision.coverage === 'none' || decision.coverage === 'low';
+
+        // Pending proposals that match: reachable, labelled, and explicitly not
+        // coverage. This is the loop the recorded sessions could not close — the
+        // model searched, found nothing, re-crawled, because staging was invisible.
+        const stagedRows: HitRow[] = [];
+        if (config.searchStaged && thin) {
+          const qTokens = queryTokens(args.query);
+          if (qTokens.length > 0) {
+            const { entries } = await staging.list();
+            for (const entry of entries) {
+              const view = stagedView(entry);
+              if (view === undefined || !kinds.includes(view.kind)) continue;
+              const scored = scorePage({ ...view, status: 'active', revision: 1, created: view.updated, links: [], sources: [], aliases: [], body: view.body, path: '' } as WikiPage, args.query, qTokens, config.agingAfterDays, config.staleAfterDays);
+              if (scored === undefined) continue;
+              stagedRows.push({
+                id: view.id,
+                kind: view.kind,
+                title: view.title,
+                status: 'staged',
+                score: scored.score,
+                match: scored.match,
+                freshness: scored.freshness,
+                snippet: scored.snippet,
+                updated: view.updated,
+                staged: true,
+              });
+            }
+            stagedRows.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+            stagedRows.splice(3);
+          }
+        }
+
+        // Nothing live and nothing pending, but the journal remembers fetching
+        // this before: the evidence exists, the write-up does not.
+        const evidence: EvidenceRow[] = [];
+        if (thin && stagedRows.length === 0 && journal !== undefined) {
+          try {
+            for (const hit of await journal.search(args.query, 3)) {
+              if (hit.record.kind !== 'web') continue;
+              evidence.push({
+                day: hit.day,
+                url: hit.record.url ?? '',
+                title: hit.record.title ?? '',
+                snippet: hit.record.snippet ?? hit.record.q ?? '',
+                unconsumed: true,
+              });
+            }
+          } catch (error) {
+            ctx.logger?.warn?.('dsh-llm-wiki: journal search failed: %s', error instanceof Error ? error.message : String(error));
+          }
+        }
+
+        if (thin && stagedRows.length > 0) decision = withCoverage(decision, 'staged');
+        else if (thin && evidence.length > 0) decision = withCoverage(decision, 'evidence');
+
         return {
-          hits: result.hits.map((hit) => ({
-            id: hit.id,
-            kind: hit.kind,
-            title: hit.title,
-            status: hit.status,
-            score: hit.score,
-            match: hit.match,
-            freshness: hit.freshness,
-            snippet: hit.snippet,
-            updated: hit.updated,
-          })),
+          hits: [
+            ...result.hits.map((hit) => ({
+              id: hit.id,
+              kind: hit.kind,
+              title: hit.title,
+              status: hit.status,
+              score: hit.score,
+              match: hit.match,
+              freshness: hit.freshness,
+              snippet: hit.snippet,
+              updated: hit.updated,
+            })),
+            ...stagedRows,
+          ],
           coverage: decision.coverage,
           use_wiki: decision.useWiki,
           need_web: decision.needWeb,
@@ -394,6 +560,9 @@ export function registerWikiTools(
           next_step: decision.nextStep,
           guide_topic: decision.guideTopic,
           total_pages: result.scanned,
+          pending_total: pendingTotal,
+          pending_note: pendingTotal === 0 ? '' : `${pendingTotal.toString()} proposal(s) await the user's approval in staging/ — wiki_review action "promote" makes them live; do not re-fetch what one of them already holds`,
+          evidence,
           related: result.related.map((hit) => ({
             id: hit.id,
             kind: hit.kind,
@@ -512,9 +681,19 @@ export function registerWikiTools(
         if (!/^[a-z0-9][a-z0-9._-]{0,79}$/.test(args.id)) {
           return { ...empty, note: 'invalid page id' };
         }
-        const page = await store.read(args.id);
+        // A page whose frontmatter does not parse throws out of `store.read`. That
+        // is a broken file, not a host failure — and answering with the thrown
+        // message hands the model an absolute host path. Reply in the documented
+        // `{found, note}` shape instead and let wiki_lint carry the details.
+        let page: WikiPage | undefined;
+        let unreadable = '';
+        try {
+          page = await store.read(args.id);
+        } catch (error) {
+          unreadable = `page "${args.id}" exists but could not be parsed (${pathFree(error)}); wiki_lint lists it under parse_failures — fix the file, or recreate the page under a new id`;
+        }
         if (page === undefined) {
-          return { ...empty, note: `no wiki page "${args.id}"` };
+          return { ...empty, note: unreadable.length > 0 ? unreadable : `no wiki page "${args.id}"` };
         }
         const { pages } = await store.listPages(['concept', 'entity', 'source']);
         const graph = WikiGraph.fromPages(pages, graphOptionsOf(config));
@@ -626,13 +805,18 @@ export function registerWikiTools(
             }
             return await saveSource(id, payload);
           }
-          const entry = await staging.put({
-            kind: 'source',
-            type: 'source',
-            payload,
-            pitch,
-            ...(args.why !== undefined ? { reason: args.why } : {}),
-          });
+          let entry: StagedEntry;
+          try {
+            entry = await staging.put({
+              kind: 'source',
+              type: 'source',
+              payload,
+              pitch,
+              ...(args.why !== undefined ? { reason: args.why } : {}),
+            });
+          } catch (error) {
+            return { id, staged_as: '', staged: false, deduplicated: false, bytes, note: `refused before review: ${error instanceof Error ? error.message : String(error)}` };
+          }
           await refreshCounts(store, staging, stats, ctx.logger);
           return { id, staged_as: entry.id, staged: true, deduplicated: false, bytes, note: `held for your review; ${gateNote(stats.pending)} — once approved, reference "${id}" in wiki_mutate sources` };
         }
@@ -884,15 +1068,23 @@ export function registerWikiTools(
                 continue;
               }
             }
-            const entry = await staging.put({
-              kind: op.kind ?? 'concept',
-              type: 'mutation',
-              payload: op,
-              pitch: renderOpPitch(op),
-              ...(why !== undefined || op.note !== undefined ? { reason: why ?? op.note } : {}),
-              ...(op.admission !== undefined ? { scores: { ...op.admission } } : {}),
-              ...(admission !== undefined ? { admission } : {}),
-            });
+            let entry: StagedEntry;
+            try {
+              entry = await staging.put({
+                kind: op.kind ?? 'concept',
+                type: 'mutation',
+                payload: op,
+                pitch: renderOpPitch(op),
+                ...(why !== undefined || op.note !== undefined ? { reason: why ?? op.note } : {}),
+                ...(op.admission !== undefined ? { scores: { ...op.admission } } : {}),
+                ...(admission !== undefined ? { admission } : {}),
+              });
+            } catch (error) {
+              // The queue refuses a proposal that could not be applied. Say so here,
+              // where it is still cheap, instead of after the user approves it.
+              refuse('rejected', error instanceof Error ? error.message : String(error));
+              continue;
+            }
             rows.push({ index, op: op.op, id, status: 'staged', staged: true, staged_as: entry.id, detail: `${entry.pitch}${graphNoteFor(id)}` });
           }
           const pendingTotal = (await staging.list()).entries.length;
@@ -1194,6 +1386,58 @@ export function registerWikiTools(
     }),
   );
 
+  // `wiki_capture`: the collapse of "save the link" + "write the page" + "grade
+  // it" into one call with two required fields. It borrows this scope's write
+  // path (approval seam, queue, live apply) rather than reimplementing it, so it
+  // obeys exactly the same gate as wiki_mutate.
+  registerWikiCapture(ctx, {
+    store,
+    config,
+    journal,
+    ask: async (toolName, reason, exec) => await askApproval(ctx, toolName, reason, exec as ExecExtras, 'unavailable'),
+    stage: async (input) => await staging.put(input),
+    saveSource: async (payload) => await saveSource(sourceId(payload.url, payload.title, parseObtained(payload.obtained)), payload),
+    stagedCard: async (url) => {
+      // The id to report is the one promotion will create for that pending
+      // payload (`src-<day>-<hash8>`), not the queue's own `src-<hash8>`: the
+      // page's `sources:` edge has to resolve after approval, not before it.
+      const { entries } = await staging.list();
+      for (const entry of entries) {
+        if (entry.type !== 'source') continue;
+        const payload = entry.payload as { url?: unknown; title?: unknown; obtained?: unknown };
+        if (payload.url !== url) continue;
+        if (typeof payload.title !== 'string') return undefined;
+        return sourceId(url, payload.title, parseObtained(typeof payload.obtained === 'string' ? payload.obtained : undefined));
+      }
+      return undefined;
+    },
+    stagedPage: async (pageId) => {
+      // A page that is not live yet but already has a proposal must be *extended*,
+      // not replaced: `put()` overwrites by id, so a second capture on the same
+      // subject would otherwise silently drop the first gist the model gathered.
+      const { entries } = await staging.list();
+      for (const entry of entries) {
+        const payload = entry.payload as { op?: unknown; id?: unknown; body?: unknown; tags?: unknown; sources?: unknown; title?: unknown };
+        if (payload.op !== 'create' || payload.id !== pageId) continue;
+        return {
+          ...(typeof payload.title === 'string' ? { title: payload.title } : {}),
+          ...(typeof payload.body === 'string' ? { body: payload.body } : {}),
+          tags: Array.isArray(payload.tags) ? payload.tags.filter((tag): tag is string => typeof tag === 'string') : [],
+          sources: Array.isArray(payload.sources) ? payload.sources.filter((id): id is string => typeof id === 'string') : [],
+        };
+      }
+      return undefined;
+    },
+    apply: async (op) => {
+      const outcome = await mutator.apply([op]);
+      const row = outcome.results[0];
+      return { applied: row?.status === 'applied', detail: row?.detail ?? row?.status ?? 'no result' };
+    },
+    refresh: async () => await refreshCounts(store, staging, stats, ctx.logger),
+    pending: async () => (await staging.list()).entries.length,
+    approvalNote,
+  });
+
   return {
     /** The live snapshot the prompt section reads. */
     stats,
@@ -1209,6 +1453,23 @@ function isValid(id: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * An error message with host paths taken out.
+ *
+ * Tool results reach the model, so they must not leak where the wiki lives
+ * (`C:\Users\…\.dsh\wiki\concepts\x.md`): the model would echo it into an answer
+ * or try to treat it as a workspace path. The file name alone is enough to act on.
+ */
+function pathFree(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const stripped = raw
+    .replaceAll(/[A-Za-z]:[\\/][^\s,;)]*/g, '<path>')
+    .replaceAll(/(^|\s)\/(?:[\w.-]+\/)*[\w.-]+/g, '$1<path>')
+    .replaceAll(/\s+/g, ' ')
+    .trim();
+  return stripped.length > 160 ? `${stripped.slice(0, 159)}…` : stripped.length > 0 ? stripped : 'unparseable frontmatter';
 }
 
 function parseObtained(raw: string | undefined): Date {

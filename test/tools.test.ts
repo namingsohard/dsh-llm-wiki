@@ -121,8 +121,9 @@ describe('plugin entry', () => {
     expect(inject).toEqual(['tools', 'systemPrompt']);
   });
 
-  it('registers the seven wiki tools', () => {
+  it('registers the eight wiki tools', () => {
     expect([...wiki.ctx.registered.keys()].sort()).toEqual([
+      'wiki_capture',
       'wiki_guide',
       'wiki_inspect',
       'wiki_lint',
@@ -145,6 +146,11 @@ describe('plugin entry', () => {
     // Progressive disclosure: the four playbooks stay on disk behind wiki_guide.
     expect(text).not.toContain('Knowledge Extraction');
     expect(text).toContain('wiki_guide');
+    // The cheap capture path is worthless if the resident prompt never names it:
+    // 0.5 replaced the two-step (source card, then wiki_mutate create with four
+    // self-graded scores) with one call, and this line is where the model learns
+    // that it exists at all.
+    expect(text).toContain('wiki_capture');
     expect(text.length).toBeLessThan(1400);
   });
 
@@ -222,6 +228,21 @@ describe('wiki_inspect tool', () => {
     expect((await wiki.call('wiki_inspect', { id: 'nope' })).found).toBe(false);
     expect((await wiki.call('wiki_inspect', { id: '../../etc/passwd' })).found).toBe(false);
     expect((await wiki.call('wiki_inspect', { id: '../../etc/passwd' })).note).toBe('invalid page id');
+  });
+
+  it('answers in the documented shape for a page it cannot parse, without leaking host paths', async () => {
+    // A hand-edited page with broken frontmatter makes `store.read` throw. That is a
+    // broken file, not a host failure: the model must still get {found, note}, and the
+    // note must not hand it an absolute path it would happily echo into an answer.
+    await wiki.call('wiki_mutate', { operations: [{ op: 'create', id: 'broken', title: 'Broken', body: 'x', admission: GOOD_ADMISSION }] });
+    const { writeFile } = await import('node:fs/promises');
+    await writeFile(join(wiki.root, 'concepts', 'broken.md'), '---\n: : : not yaml\n---\nbody\n', 'utf8');
+    const value = await wiki.call('wiki_inspect', { id: 'broken' });
+    expect(value.found).toBe(false);
+    expect(value.note).toContain('could not be parsed');
+    expect(value.note).toContain('wiki_lint');
+    expect(value.note).not.toContain(wiki.root);
+    expect(value.note).not.toMatch(/[A-Za-z]:\\/);
   });
 });
 
@@ -411,8 +432,17 @@ describe('write gate: staging', () => {
     expect(mut.note).toContain('wiki_review');
 
     const search = await gated.call('wiki_search', { query: 'compaction basics' });
-    expect(search.hits).toHaveLength(0);
-    expect(search.coverage).toBe('none');
+    // 0.5: a pending proposal is reachable but explicitly not coverage — the model
+    // sees that the knowledge exists and needs approval, instead of re-fetching it.
+    expect(search.coverage).toBe('staged');
+    expect(search.use_wiki).toBe(false);
+    expect(search.need_web).toBe(true);
+    expect(search.hits).toHaveLength(1);
+    expect(search.hits[0]!.status).toBe('staged');
+    expect(search.hits[0]!.staged).toBe(true);
+    expect(search.pending_total).toBe(2);
+    expect(search.pending_note).toContain('wiki_review');
+    expect(search.evidence).toEqual([]);
     const lint = await gated.call('wiki_lint', {});
     expect(lint.scanned).toBe(0);
     expect((await gated.staging.list()).entries).toHaveLength(2);

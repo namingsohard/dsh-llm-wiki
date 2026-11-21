@@ -17,13 +17,35 @@ import Schema from '@deepseek-ai/schemastery';
 export type WikiApprovalMode = 'staging' | 'inline' | 'off';
 /**
  * The web-access nudge (see `hooks/wiki-nudge.ts`).
- * - `next-step`: when a turn used web tools without any wiki tool, fold one
- *   reminder into the next step's input — before the model composes its answer,
- *   and without extending the turn. The default.
+ * - `debt`: when a turn learned something outside the wiki (web/read/browser)
+ *   while the wiki did not cover it, and nothing was written back, deliver one
+ *   short hint on the tool result that caused it plus one fallback reminder
+ *   before the model composes its answer — the turn is never extended. The
+ *   default.
  * - `off`: register no listeners; the prompt is the only guidance.
- * The legacy spelling `turn-end` is accepted and normalized to `next-step`.
+ * The legacy spellings `next-step` and `turn-end` are accepted and normalized
+ * to `debt` (0.5 renamed the mode when the trigger moved from "a wiki tool ran"
+ * to "the turn owes the wiki a capture").
  */
-export type WikiNudgeMode = 'next-step' | 'off';
+export type WikiNudgeMode = 'debt' | 'next-step' | 'off';
+/**
+ * What a captured fact does by default (see the `wiki_capture` tool).
+ * - `stage`: park it in `staging/` and let the user approve it. The default.
+ * - `inline`: ask through the harness approval channel at call time.
+ * - `off`: `wiki_capture` reports the write gate is closed and does nothing.
+ * Independent of {@link WikiApprovalMode}, which governs the low-level
+ * `wiki_mutate` / `wiki_source_save` tools.
+ */
+export type WikiCapturePolicy = 'stage' | 'inline' | 'off';
+/**
+ * How `wiki_capture` scores admission for the page it drafts.
+ * - `implicit`: the capture is already an explicit, user-gated proposal, so the
+ *   four admission scores are derived from the evidence (a URL + a gist) instead
+ *   of being asked of the model. Removes the four self-graded fields that made
+ *   `wiki_mutate create` the most expensive capture call in the harness.
+ * - `scored`: keep the v0.4 behaviour and require explicit scores.
+ */
+export type WikiCaptureAdmission = 'implicit' | 'scored';
 /**
  * How the write path treats a link whose target no page answers (a dangling
  * edge). See `docs/proposal-graph-maintenance.md` (G2).
@@ -63,6 +85,26 @@ export interface WikiConfig {
     maxStagedBytes: number;
     /** Reminder folded into the next step after a turn browsed the web without the wiki. */
     nudge: WikiNudgeMode;
+    /** Also attach the short hint to the tool result that created the capture debt. */
+    nudgeInline: boolean;
+    /** Whether subagents that read external material are reminded too. */
+    nudgeSubagents: boolean;
+    /** After this many ignored reminders in one session, stay quiet for the rest of it. */
+    refusalLatch: number;
+    /** Default write gate for `wiki_capture`. */
+    capturePolicy: WikiCapturePolicy;
+    /** How `wiki_capture` scores admission. */
+    captureAdmission: WikiCaptureAdmission;
+    /** Let `wiki_search` report pages that are still parked in `staging/`. */
+    searchStaged: boolean;
+    /** Record every external acquisition (query, URL, title, short snippet) in `journal/`. */
+    journal: boolean;
+    /** Days of acquisition journal to keep. */
+    journalMaxDays: number;
+    /** Snippet cap per journal record (characters). */
+    journalSnippetChars: number;
+    /** Verbose decision logging for the nudge/debt machinery. */
+    debug: boolean;
     /** How the write path handles a link target that no page answers. */
     linkTargetCheck: LinkTargetCheck;
     /** Nominate candidate links for a page being created or updated (never auto-written). */
@@ -96,7 +138,17 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
     mutationLog: Schema<boolean, boolean, "defined">;
     approval: Schema<"staging" | "inline" | "off", "staging" | "inline" | "off", "defined">;
     maxStagedBytes: Schema<number, number, "defined">;
-    nudge: Schema<"off" | "next-step" | "turn-end", "off" | "next-step" | "turn-end", "defined">;
+    nudge: Schema<"off" | "debt" | "next-step" | "turn-end", "off" | "debt" | "next-step" | "turn-end", "defined">;
+    nudgeInline: Schema<boolean, boolean, "defined">;
+    nudgeSubagents: Schema<boolean, boolean, "defined">;
+    refusalLatch: Schema<number, number, "defined">;
+    capturePolicy: Schema<"inline" | "off" | "stage", "inline" | "off" | "stage", "defined">;
+    captureAdmission: Schema<"implicit" | "scored", "implicit" | "scored", "defined">;
+    searchStaged: Schema<boolean, boolean, "defined">;
+    journal: Schema<boolean, boolean, "defined">;
+    journalMaxDays: Schema<number, number, "defined">;
+    journalSnippetChars: Schema<number, number, "defined">;
+    debug: Schema<boolean, boolean, "defined">;
     linkTargetCheck: Schema<"off" | "warn" | "strict", "off" | "warn" | "strict", "defined">;
     linkSuggest: Schema<boolean, boolean, "defined">;
     linkSuggestLimit: Schema<number, number, "defined">;
@@ -119,7 +171,17 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
     mutationLog: Schema<boolean, boolean, "defined">;
     approval: Schema<"staging" | "inline" | "off", "staging" | "inline" | "off", "defined">;
     maxStagedBytes: Schema<number, number, "defined">;
-    nudge: Schema<"off" | "next-step" | "turn-end", "off" | "next-step" | "turn-end", "defined">;
+    nudge: Schema<"off" | "debt" | "next-step" | "turn-end", "off" | "debt" | "next-step" | "turn-end", "defined">;
+    nudgeInline: Schema<boolean, boolean, "defined">;
+    nudgeSubagents: Schema<boolean, boolean, "defined">;
+    refusalLatch: Schema<number, number, "defined">;
+    capturePolicy: Schema<"inline" | "off" | "stage", "inline" | "off" | "stage", "defined">;
+    captureAdmission: Schema<"implicit" | "scored", "implicit" | "scored", "defined">;
+    searchStaged: Schema<boolean, boolean, "defined">;
+    journal: Schema<boolean, boolean, "defined">;
+    journalMaxDays: Schema<number, number, "defined">;
+    journalSnippetChars: Schema<number, number, "defined">;
+    debug: Schema<boolean, boolean, "defined">;
     linkTargetCheck: Schema<"off" | "warn" | "strict", "off" | "warn" | "strict", "defined">;
     linkSuggest: Schema<boolean, boolean, "defined">;
     linkSuggestLimit: Schema<number, number, "defined">;

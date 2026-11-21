@@ -97,6 +97,10 @@ export const MEASURED_HOSTS: readonly string[] = [
   '0.2.1-alpha.1',
   '0.2.1-rc.1',
   '0.2.1-rc.2',
+  // Measured 2026-11-22 by `pnpm compat 0.2.2-rc.5`: admitted by the range, LOADABLE
+  // to the gate 0.2.2 itself ships (byte-identical to 0.2.1-rc.2's), and 32/32 seams
+  // this plugin reads still identical. Nothing to do on the manifest side.
+  '0.2.2-rc.5',
 ];
 
 /**
@@ -262,6 +266,85 @@ describe('session message attribution', () => {
     const stripComments = (text: string): string => text.replaceAll(/\/\*[\s\S]*?\*\//g, '').replaceAll(/\/\/[^\n]*/g, '');
     for (const file of ['src/hooks/wiki-nudge.ts', 'client/wiki-client.js']) {
       expect(stripComments(readFileSync(join(root, file), 'utf8'))).not.toMatch(/kind:\s*'plugin'/);
+    }
+  });
+});
+
+/** One row of the audit's seam table: a label, the host package, and the pinned declaration. */
+type SeamRow = readonly [label: string, pkg: string, pattern: RegExp];
+
+/** The audit tables, read from the script itself so the two cannot disagree. */
+async function seamTables(): Promise<{ SEAMS: SeamRow[]; ABSENCES: SeamRow[]; OBSERVATIONS: SeamRow[]; FETCHED: string }> {
+  const url = new URL('../scripts/compat/seams.mjs', import.meta.url).href;
+  const module = (await import(url)) as { SEAMS: SeamRow[]; ABSENCES: SeamRow[]; OBSERVATIONS: SeamRow[] };
+  return { ...module, FETCHED: readFileSync(join(root, 'scripts', 'compat', 'fetch.mjs'), 'utf8') };
+}
+
+/**
+ * The web-tool seam, which is the one the nudge hangs off.
+ *
+ * `src/hooks/wiki-nudge.ts` decides what to say from `tools/result` of a `web_search`
+ * or `web_fetch` call: it needs the tool names, the argument object it quotes back to
+ * the model, and — the part a text comparison cannot express — the absence of
+ * `concludesTurn`. A web tool that ended the turn would make the nudge unreachable,
+ * and nothing in the plugin would look broken.
+ *
+ * These assertions are cheap and offline: they read the audit's own tables, so a
+ * release that moves a web tool cannot quietly drop its guard.
+ */
+describe('web tool seam', () => {
+  it('pins both web tools by name and by argument shape', async () => {
+    const { SEAMS } = await seamTables();
+    const row = (label: string): SeamRow => {
+      const found = SEAMS.find(([name]) => name === label);
+      if (found === undefined) throw new Error(`seams.mjs has no guard named ${JSON.stringify(label)}`);
+      return found;
+    };
+    for (const label of ['web tool: web_search registration', 'web tool: web_fetch registration']) {
+      expect(row(label)[1]).toBe('dsh-tool-web');
+    }
+    // The shapes the nudge quotes back: `{ queries: string[] }` and `{ url: string }`.
+    expect(row('web tool: web_search arguments { queries: string[] }')[2].test('parameters: { queries: {')).toBe(true);
+    expect(row('web tool: web_fetch arguments { url: string }')[2].test('parameters: { url: {')).toBe(true);
+  });
+
+  it('requires the web tools NOT to conclude the turn', async () => {
+    const { ABSENCES } = await seamTables();
+    const guard = ABSENCES.find(([, pkg]) => pkg === 'dsh-tool-web');
+    expect(guard, 'no absence guard on dsh-tool-web').toBeDefined();
+    // The guard has to be able to see the marker it forbids, or it proves nothing.
+    expect((guard as SeamRow)[2].test('concludesTurn: true,')).toBe(true);
+  });
+
+  it('records the per-step admission gate as by-design, never as a finding', async () => {
+    const { SEAMS, OBSERVATIONS } = await seamTables();
+    const sample = '}), { when: ({ modelSelection }) => ctx.web.searchReady(modelSelection.provider) });';
+    const guarded = OBSERVATIONS.filter(([, pkg, pattern]) => pkg === 'dsh-tool-web' && pattern.test(sample));
+    expect(guarded.length, 'the 0.2.2 `when:` admission gate is not observed anywhere').toBeGreaterThan(0);
+    // …and that it is NOT one of the judged seams: 0.2.1 has no `when:` at all, so a
+    // judged row would report a permanent "new seam" on every run against that line.
+    expect(SEAMS.some(([, , pattern]) => pattern.test(sample))).toBe(false);
+  });
+
+  it('fetches the package the web guard reads', async () => {
+    const { FETCHED } = await seamTables();
+    expect(FETCHED).toContain("'@deepseek-ai/dsh-tool-web'");
+  });
+});
+
+describe('seam table hygiene', () => {
+  it('keeps the tools/result seam independent of the receiver type name', async () => {
+    // 0.2.2 renamed the receiver `ToolRuntime` -> `ToolsService` and moved the event
+    // block into `lib/types/events.d.ts`. A listener contract that breaks on a type
+    // rename is not a contract; the seam compares the parameters, not the `this`.
+    const { SEAMS } = await seamTables();
+    const pattern = SEAMS.find(([label]) => label.startsWith('events: tools/result'))?.[2];
+    expect(pattern).toBeDefined();
+    for (const receiver of ['ToolRuntime', 'ToolsService']) {
+      expect(
+        (pattern as RegExp).test(`'tools/result'(this: Scoped<${receiver}>, exec: Readonly<ToolExecution>, result: Readonly<ToolExecutionResult>): undefined;`),
+        `the tools/result seam no longer reads a Scoped<${receiver}> host`,
+      ).toBe(true);
     }
   });
 });

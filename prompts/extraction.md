@@ -2,34 +2,38 @@
 
 After acquiring external material (web search results, fetched pages,
 documents), turn it into durable knowledge instead of leaving it in the
-transcript:
+transcript.
 
-1. `wiki_source_save` the material you actually used: title, URL, retrieval
-   time. That is all a source card holds — the wiki stores no original text,
-   so never paste page content into it. The card answers one later question:
-   where did this claim come from. One card per source, even when several
-   facts come from it; the same URL deduplicates to the existing card. If the
-   material has no URL (a colleague's answer, a private document), say what
-   it was in the title and accept that the claim will be harder to re-verify.
-2. Extract candidate knowledge from what you read, while it is still in
-   context — after this turn the original is gone and only your notes remain:
-   - Concepts — reusable abstractions, mechanisms, patterns, how-things-work.
-   - Entities — concrete products, projects, tools, organizations, people.
-   - Relations — how concepts/entities connect (part-of, competes-with,
-     depends-on, supersedes...).
-3. Judge each candidate through the four admission dimensions BEFORE writing,
-   scoring 0..3 each:
-   - reusability: will future tasks plausibly reuse it?
-   - stability: valid over weeks/months, not just this session?
-   - novelty: adds something `wiki_search` does not already return?
-   - abstraction: a knowledge summary, not a transient event?
-   Run `wiki_search` on the candidate title first: if a page already covers
-   it, the candidate's novelty is low — plan an UPDATE/MERGE, not a CREATE.
-4. Write the knowledge into the page body and cite the card id in `sources`.
-   A page is where the summary lives; the card only proves it. A claim with no
-   card behind it is an opinion, so leave it out or mark it as your own
-   inference.
+**Default: one call.** `wiki_capture({subject, gist, url})` — the subject as the
+page title, one sentence of substance as the gist, the URL you actually used.
+That files the source card (deduplicated by URL), the page (`Summary` /
+`Details` / `Sources`), the `sources:` edge, tags, and the admission verdict, and
+answers with a one-line receipt. Optional: `source_title`, `tags[]`, `page_id`.
+Use `page_id` (or a subject that already has a page) to append a bullet instead
+of replacing the page. No admission scores are asked for — the evidence supplies
+them (`captureAdmission: implicit`). Do not skip the gist: a subject+URL with no
+claim is a card, not knowledge.
 
-Temporary task events, session chatter, one-off facts, and raw link dumps do
-not belong in the wiki. The Admission Controller rejects weak candidates;
-they are journaled, not written.
+**When to use the fine-grained path instead** — `wiki_source_save` and then
+`wiki_mutate create/update` with explicit scores — only when you need control a
+capture cannot give: a full body with structure and `## Related` links, several
+pages from one source, a merge, or a deliberately chosen admission score. A card
+alone is never knowledge: `sources/` holds where a claim came from, the page holds
+the claim.
+
+What is worth capturing, decided while the material is still in context (after
+this turn the original is gone and only your notes remain):
+
+- Concepts — reusable abstractions, mechanisms, patterns, how-things-work.
+- Entities — concrete products, projects, tools, organizations, people.
+- Relations — how concepts/entities connect (part-of, competes-with, depends-on,
+  supersedes...). Relations belong on a page, not in a source card.
+
+Before capturing, `wiki_search` the subject once. `high` → update what is there.
+`staged` → a proposal already holds this: say so and call `wiki_review` to get it
+approved, do not capture it twice. `evidence` → the journal remembers you fetched
+this and never wrote it up: `wiki_capture` it now, reusing the recorded URL.
+
+Temporary task events, session chatter, one-off facts, and raw link dumps do not
+belong in the wiki. The Admission Controller rejects weak candidates; they are
+journaled, not written.

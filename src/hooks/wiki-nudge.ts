@@ -1,306 +1,125 @@
 import { randomUUID } from 'node:crypto';
-import type { WikiNudgeMode } from '../config.js';
+import type { WikiConfig, WikiNudgeMode } from '../config.js';
 import type { WikiPromptStats } from '../prompt.js';
+import type { AcquisitionJournal, JournalRecord } from '../capture/journal.js';
+import {
+  SEARCH_TOOL_NAME,
+  createDebtTracker,
+  isMaterialTool,
+  isWriteTool,
+  type CaptureLanding,
+  type DebtNotice,
+  type DebtSnapshot,
+  type DebtTracker,
+  type MaterialObservation,
+  type NoticeReason,
+} from '../capture/debt.js';
 
 /**
- * The web-access nudge: when a turn goes to the web without involving the
- * wiki, fold one reminder into the **next step's input** — before the model
- * composes the answer it owes the user.
+ * The capture-debt nudge: the enforcement behind the resident "wiki-first"
+ * prompt.
  *
- * Why the next step. The resident prompt already says "wiki-first", and a
- * prompt is the weakest constraint in the system: under load the model skips
- * it. This module is the enforcement a prompt cannot be. It listens on
- * `tools/result` to observe what the turn did (an emit: never blocking, never
- * rewriting, and the harness contains a throwing listener), and on
- * `agent/pre-step`, whose `enter` decision carries the messages about to be
- * handed to the model. Appending there is what the official context-injecting
- * plugins do, it costs no extra step, and the turn is never extended — so the
- * user-facing answer stays the last message of the turn. The placement is
- * natural: every web tool call is followed by another step (only a tool
- * declaring `concludesTurn` ends a turn early, and `web_search` / `web_fetch` do
- * not), and that step is exactly where the model reads the results and starts
- * composing.
+ * ## What changed in 0.5, and why
  *
- * Why not the turn boundary. The previous design listened on
- * `agent/turn-stopping` and delivered with `agent.steer()`. That fires *after*
- * the answer has been generated and appended, and the loop re-checks the
- * next-step inbox before breaking, so the steer necessarily bought one more
- * step — which made bookkeeping prose ("saved it to the wiki, awaiting your
- * review") the final message of the turn and pushed the real answer off the
- * last screen. Reverted per ticket WIKI-NUDGE-1; do not reintroduce it.
- * `agent.inject()` is no escape either: it writes to the same `nextStep`
- * inbox the loop re-checks, so it extends the turn exactly the same way.
+ * v0.4 decided whether to speak from tool *usage*: any `wiki_*` call — the very
+ * behaviour the resident prompt commands — marked the turn as "the wiki was
+ * involved" and silenced the reminder. Replaying recorded sessions showed the
+ * cost: of 23 turns that searched the wiki first, got `coverage: none` and then
+ * researched the web, **23/23 received no reminder at all** — the one stance
+ * that most needs a nudge was the only one that could not get one.
  *
- * Why not after every web call. Research happens in bursts: a task may fire a
- * dozen searches in its opening minutes. Reminding after each one spends the
- * model's attention on the same sentence twelve times. What actually matters
- * is that the knowledge gets written eventually, so one reminder per turn,
- * placed where the model still has steps left to act, covers the whole burst.
+ * 0.5 asks a different question: *does this turn owe the wiki a capture?* That
+ * state lives in `capture/debt.ts` (a read never pays the debt, only a write
+ * does; a `wiki_search` that returns `coverage: none` is evidence the debt is
+ * being created, not evidence it was paid). This module is the transport: it
+ * feeds the tracker from the tool-result seam, and delivers the tracker's two
+ * notices. **All wording comes from `debt.ts`** — do not write copy here; the
+ * v0.4 reminder told the model to "go search again", and the model discharged
+ * it with one more `wiki_search` ("A quick wiki_search is cheap and complies")
+ * and then answered without writing anything.
  *
- * Host compatibility (the versions `package.json` peers admit): `tools/result`,
- * `agent/pre-step`, `subagent/start` and the `{ id, role, content, source }`
- * message shape are declared identically from 0.1.5-rc.1 through 0.2.1-rc.2, so
- * this module needs no version branching — with one exception, the message
- * `source`, which session format v4 tightened; see {@link NUDGE_SOURCE_KIND}.
+ * ## The three seams
  *
- * Position in the pre-step waterfall: we `await next()` first and append to
- * the decision the listeners behind us produced. They keep the power to veto
- * or rewrite the step; we only ever add to their result and they do not see
- * our message. Folding the other way round would be equally legal, just
- * silent in the other direction.
+ * 1. `tools/post-execute` — a waterfall around the settled dispatch result.
+ *    We observe there (`exec.name` / `exec.agent` / `exec.arguments` and the
+ *    result's `value`, which carries `wiki_search`'s `coverage` and the web
+ *    tools' `url/title/snippet`) and fold the **inline** hint into the
+ *    `additionalContexts` the harness hands the model alongside that very tool
+ *    result. Same step: the hint arrives exactly when the model reads the
+ *    material, and it costs no extra step.
+ * 2. `tools/result` — an emit, used only as a *fallback observation* channel.
+ *    Hosts that predate `tools/post-execute` still feed the tracker, so the
+ *    fallback reminder below keeps working; they just lose the same-step hint.
+ *    The two channels de-duplicate on `callId`, so a call is never counted
+ *    twice.
+ * 3. `agent/pre-step` — the **full** reminder, folded into the messages about to
+ *    enter the next step, before the model composes its answer. `await next()`
+ *    first, then append: the listeners behind us keep the power to veto or
+ *    rewrite the step and they do not see our message.
+ *
+ * ## Why not the turn boundary (WIKI-NUDGE-1 — do not reintroduce)
+ *
+ * The v0.3 design listened on `agent/turn-stopping` and delivered with
+ * `agent.steer()`. That fires *after* the answer has been generated and
+ * appended, and the loop re-checks the next-step inbox before breaking, so the
+ * steer necessarily bought one more step — which pushed bookkeeping prose
+ * ("saved it to the wiki, awaiting your review") into the last screen and the
+ * real answer off it. `agent.inject()` writes to the same `nextStep` inbox and
+ * extends the turn the same way. `tools/post-execute` and `agent/pre-step` are
+ * the only two seams that add context without extending the turn.
+ *
+ * ## Budgets and dedupe
+ *
+ * Per turn and per *session family* (a parent and its subagents share a
+ * family): at most one inline hint and one full reminder. The tracker enforces
+ * one of each per agent; {@link CaptureNudge} narrows that to the family so a
+ * parent and the child it delegated to cannot both nag about the same research.
+ * Subagents are tracked (they are usually the agent that actually read the
+ * pages) unless `nudgeSubagents` is off.
+ *
+ * Host compatibility: `tools/result`, `agent/pre-step` and `subagent/start` are
+ * declared identically from 0.1.5-rc.1 onwards; `tools/post-execute` is newer,
+ * which is why it is registered defensively and has a fallback. Message
+ * `source` is the one shape that changed — see {@link NUDGE_SOURCE_KIND}.
  *
  * @module dsh-llm-wiki/hooks/wiki-nudge
  */
 
-/** Any wiki tool call counts: the wiki was part of the turn, however it was used. */
-export const WIKI_TOOL_NAMES: readonly string[] = [
-  'wiki_search',
-  'wiki_inspect',
-  'wiki_source_save',
-  'wiki_mutate',
-  'wiki_review',
-  'wiki_lint',
-  'wiki_guide',
-];
-
-/** Tools that mean "the answer came from outside the wiki". */
-export const WEB_TOOL_NAMES: readonly string[] = ['web_search', 'web_fetch'];
-
 const PLUGIN_NAME = 'dsh-llm-wiki';
 
 /**
- * The durable producer kind stamped on every reminder.
- *
- * Session format v4 (`dsh` 0.1.7-alpha.1 and later) retired the
- * `{ kind: 'plugin', plugin: <name> }` wrapper: `dsh-session-format-v3-to-v4`
- * refuses it on the append path — "format v4 message requires a producer-owned
- * source kind" — and lifts legacy rows of producers it does not know to
- * `plugin:<name>`. So `plugin:dsh-llm-wiki` is what v4 wants *and* what our own
- * pre-v4 reminders become when a host migrates a session, which keeps old and
- * new rows attributed identically. The v3 hosts in the supported range
- * (0.1.5-rc.1 … 0.1.6-alpha.2) only require a non-empty `kind` string on a
- * `user/message`, so this single spelling is valid across the whole range.
+ * The message source this module publishes. Session format v4 (dsh 0.1.7+)
+ * rejects the retired `{ kind: 'plugin' }` wrapper with "format v4 message
+ * requires a producer-owned source kind", so the kind names the producer.
  */
 export const NUDGE_SOURCE_KIND = `plugin:${PLUGIN_NAME}`;
 
-/**
- * The message shape the harness accepts in `agent/pre-step`'s `enter.messages`
- * — `{ id, role, content, source }`, built structurally because the harness
- * module that mints these (`@deepseek-ai/dsh-llm`) is not a dependency of this
- * plugin. The bundled `dsh-repeat-tool-reminder` plugin carries its own copy of
- * the same helper. `source.kind` + `form: 'notice'` is what makes the reminder a
- * plugin-signed notice in the UI rather than a fake user turn.
- */
+/** Summary line the session UI shows for one notice. */
+export const NUDGE_SUMMARY = 'wiki capture debt';
+
+/** A message this module can fold into the model's input. */
 export interface NudgeMessage {
-  readonly id: string;
-  readonly role: 'user';
-  readonly content: readonly { readonly type: 'text'; readonly text: string }[];
-  /** Producer attribution — see {@link NUDGE_SOURCE_KIND} for why `kind` is not `'plugin'`. */
-  readonly source: {
-    readonly kind: string;
-    readonly form: 'notice';
-    readonly summary: string;
-  };
+  id: string;
+  role: 'user';
+  content: readonly { type: 'text'; text: string }[];
+  source: { kind: string; form?: 'notice'; summary?: string };
 }
 
-/** The part of an `Agent` this module touches. */
+/** The part of an `Agent` this module reads (`parentSessionId` is runtime-only). */
 export interface NudgeAgent {
-  readonly id: string;
+  id: string;
+  parentSessionId?: string;
 }
 
-/** Minimal logger surface (matches the Cordis `ctx.logger` shape we use). */
-export interface NudgeLogger {
-  info?: (message: string, ...args: unknown[]) => void;
-  warn?: (message: string, ...args: unknown[]) => void;
-}
+/** `agent/pre-step`'s decision, as far as this module touches it. */
+export type EnterDecision =
+  | { kind: 'reject' }
+  | { kind: 'enter'; messages: NudgeMessage[]; startsRequestSeries?: true };
 
-interface ToolResultPayload {
-  readonly name?: unknown;
-  readonly agent?: unknown;
-}
-
-interface TurnPayload {
-  readonly agent?: unknown;
-  readonly turn?: unknown;
-}
-
-/** The `agent/pre-step` decision shape this module folds context into. */
-export interface EnterDecision {
-  readonly kind: 'reject' | 'enter';
-  readonly messages?: readonly NudgeMessage[];
-  readonly startsRequestSeries?: true;
-}
-
-/** What one agent did in the turn currently being watched. */
-interface TurnWatch {
-  /** Turn number the counters belong to (`-1` until the first pre-step). */
-  turn: number;
-  /** Web tool calls observed in this turn. */
-  web: number;
-  /** Whether any wiki tool ran in this turn. */
-  wiki: boolean;
-  /** Turn we last reminded on, so a turn is never reminded twice. */
-  nudgedTurn: number;
-}
-
-/** Test seam: the observable counters for one agent. */
-export interface WatchSnapshot {
-  turn: number;
-  web: number;
-  wiki: boolean;
-  nudgedTurn: number;
-}
-
-export interface NudgeWatcherOptions {
-  stats: WikiPromptStats;
-  logger?: NudgeLogger | undefined;
-  /** Agents to leave alone (subagents: their parent gets nudged anyway). */
-  excluded?: WeakSet<object>;
-}
-
-export interface NudgeWatcher {
-  /**
-   * `agent/pre-step`: rearm the counters when the turn changes, then fold the
-   * reminder (when one is owed) into the downstream `enter` decision. Returns
-   * the decision to hand back to the harness — unchanged when there is nothing
-   * to add, so other listeners' decisions are never disturbed.
-   */
-  onPreStep(payload: TurnPayload | undefined, downstream: EnterDecision | undefined): EnterDecision | undefined;
-  /** `tools/result`: record which side of the fence this call was on. */
-  onToolResult(exec: ToolResultPayload | undefined): void;
-  /** Inspect the counters for one agent (tests and diagnostics). */
-  peek(agent: NudgeAgent): WatchSnapshot | undefined;
-}
-
-/** Render the reminder the model receives as a plugin-sourced user message. */
-export function renderNudge(webCalls: number, stats: WikiPromptStats): string {
-  const state = stats.pages === 0
-    ? 'the wiki is still empty, which is exactly when it should be seeded'
-    : `the wiki has ${stats.pages} page(s) on record`;
-  const pending = stats.pending > 0 ? ` ${stats.pending} proposal(s) already await the user's wiki_review.` : '';
-  return [
-    `[${PLUGIN_NAME}] This turn made ${webCalls} web call(s) and never touched the wiki (${state}).${pending}`,
-    'Before composing your answer, run wiki_search on what you just learned.',
-    'Do not redo work you already finished.',
-    'If any of it is durable — a mechanism, a product fact, a decision you will reuse — write it once, before you answer:',
-    'wiki_source_save for the link, then wiki_mutate for the page; the write gate holds it for the user.',
-    'If nothing here is worth keeping, skip it silently and answer the user — and answer them last.',
-  ].join('\n');
-}
-
-function buildMessage(text: string): NudgeMessage {
-  return Object.freeze({
-    id: randomUUID(),
-    role: 'user' as const,
-    content: Object.freeze([{ type: 'text' as const, text }]),
-    source: Object.freeze({
-      kind: NUDGE_SOURCE_KIND,
-      form: 'notice' as const,
-      summary: 'wiki-first reminder',
-    }),
-  });
-}
-
-/**
- * Build the per-agent turn tracker. Both handlers are total: a malformed
- * payload, a missing agent, or a missing/foreign downstream decision degrades
- * to passing the downstream through untouched, because these run inside the
- * step loop where a throw would cost the user their turn.
- */
-export function createNudgeWatcher(options: NudgeWatcherOptions): NudgeWatcher {
-  const watches = new WeakMap<NudgeAgent, TurnWatch>();
-  const excluded = options.excluded;
-
-  const warn = (message: string, error: unknown): void => {
-    try {
-      options.logger?.warn?.(`dsh-llm-wiki nudge: ${message}: ${String(error)}`);
-    } catch {
-      // A broken logger must not break the loop either.
-    }
-  };
-
-  function watchFor(agent: NudgeAgent): TurnWatch {
-    let watch = watches.get(agent);
-    if (watch === undefined) {
-      watch = { turn: -1, web: 0, wiki: false, nudgedTurn: -1 };
-      watches.set(agent, watch);
-    }
-    return watch;
-  }
-
-  function asAgent(value: unknown): NudgeAgent | undefined {
-    if (typeof value !== 'object' || value === null) return undefined;
-    const candidate = value as NudgeAgent;
-    if (typeof candidate.id !== 'string') return undefined;
-    if (excluded?.has(candidate)) return undefined;
-    return candidate;
-  }
-
-  function asTurn(value: unknown): number {
-    return typeof value === 'number' && Number.isFinite(value) ? value : -1;
-  }
-
-  function onPreStep(payload: TurnPayload | undefined, downstream: EnterDecision | undefined): EnterDecision | undefined {
-    const agent = asAgent(payload?.agent);
-    if (agent === undefined) return downstream;
-    const turn = asTurn(payload?.turn);
-    const watch = watchFor(agent);
-    if (watch.turn === -1) {
-      // First pre-step we happen to see for this agent. Adopt the turn number
-      // but KEEP any counts already observed: a tool can be observed before the
-      // first pre-step reaches us (harness ordering, or a listener registered
-      // late), and dropping those counts would silently lose the reminder.
-      watch.turn = turn;
-    } else if (turn >= 0 && watch.turn !== turn) {
-      // A new turn: a fresh research burst starts from zero.
-      watch.turn = turn;
-      watch.web = 0;
-      watch.wiki = false;
-    }
-    if (downstream?.kind !== 'enter') return downstream; // rejected or absent: the reminder stays owed
-    if (watch.web === 0 || watch.wiki) return downstream; // nothing to say
-    if (watch.nudgedTurn === turn) return downstream; // already said it this turn
-
-    // Claim it before publishing: the turn gets exactly one reminder whatever
-    // the harness does with the message.
-    watch.nudgedTurn = turn;
-    const reminder = buildMessage(renderNudge(watch.web, options.stats));
-    // Never mutate the downstream batch — the harness freezes what it publishes.
-    const messages = [...(downstream.messages ?? []), reminder];
-    // Spread the downstream decision and replace only its message batch, so a
-    // decision field newer than this plugin survives us.
-    return { ...downstream, messages };
-  }
-
-  function onToolResult(exec: ToolResultPayload | undefined): void {
-    const agent = asAgent(exec?.agent);
-    if (agent === undefined || typeof exec?.name !== 'string') return;
-    const watch = watchFor(agent);
-    if (WIKI_TOOL_NAMES.includes(exec.name)) watch.wiki = true;
-    else if (WEB_TOOL_NAMES.includes(exec.name)) watch.web++;
-  }
-
-  return {
-    onPreStep: (payload, downstream) => {
-      try {
-        return onPreStep(payload, downstream);
-      } catch (error) {
-        warn('pre-step failed', error);
-        return downstream;
-      }
-    },
-    onToolResult: (exec) => {
-      try {
-        onToolResult(exec);
-      } catch (error) {
-        warn('tool-result observation failed', error);
-      }
-    },
-    peek: (agent) => {
-      const watch = watches.get(agent);
-      return watch === undefined ? undefined : { ...watch };
-    },
-  };
+/** `tools/post-execute`'s decision, as far as this module touches it. */
+export interface ToolDecision {
+  readonly kind: string;
+  readonly additionalContexts?: readonly NudgeMessage[];
 }
 
 /** The plugin-side surface the hook needs from the Cordis context. */
@@ -310,59 +129,645 @@ export interface NudgeHost {
   logger?: NudgeLogger | undefined;
 }
 
+export interface NudgeLogger {
+  info?(message: string, ...args: unknown[]): void;
+  warn?(message: string, ...args: unknown[]): void;
+}
+
+/** Optional collaborators the 0.5 hook reads (the journal is recorded here). */
+export interface NudgeDeps {
+  journal?: AcquisitionJournal;
+}
+
+/** The switches this module obeys, taken from the resolved plugin config. */
+export interface NudgeSwitches {
+  nudge?: WikiNudgeMode;
+  nudgeInline?: boolean;
+  nudgeSubagents?: boolean;
+  refusalLatch?: number;
+  debug?: boolean;
+  /** Read only to word the reminder honestly (see `landingOf`). */
+  capturePolicy?: 'stage' | 'inline' | 'off';
+  approval?: 'staging' | 'inline' | 'off';
+}
+
+/**
+ * Where a capture would actually land, so the reminder does not promise an
+ * approval step in a wiki that has nobody to approve anything.
+ */
+function landingOf(base: NudgeSwitches): CaptureLanding {
+  if (base.approval === 'off') return 'live';
+  return base.capturePolicy === 'inline' ? 'approved' : 'staged';
+}
+
+export interface CaptureNudgeOptions {
+  /** Resolved plugin config (or just the mode, for a bare wiring). */
+  config: WikiNudgeMode | NudgeSwitches;
+  /** Live page/proposal counts, for the debug log only (the notices come from `debt.ts`). */
+  stats?: WikiPromptStats;
+  logger?: NudgeLogger | undefined;
+  journal?: AcquisitionJournal | undefined;
+  /** Look up a tool *definition*, so a web tool is recognised by what it renders. */
+  resolveTool?: ((name: string) => unknown) | undefined;
+  /** Injectable clock (tests). */
+  now?: (() => number) | undefined;
+  /** Bound on the call-id de-duplication set. */
+  maxCalls?: number;
+}
+
+/** The transport object: one method per seam, plus a read-only view for tests. */
+export interface CaptureNudge {
+  /** `subagent/start`: learn who a child belongs to (family de-dupe). */
+  onSubagentStart(info: unknown): void;
+  /** `tools/result`: fallback observation (no inline channel on this host). */
+  onToolResult(exec: unknown, result: unknown): void;
+  /** `tools/post-execute`: observe, and attach the inline hint to this result. */
+  onPostExecute(exec: unknown, result: unknown, downstream: ToolDecision): ToolDecision;
+  /** `agent/pre-step`: fold the full reminder into the step that is about to enter. */
+  onPreStep(payload: unknown, downstream: EnterDecision | undefined): EnterDecision | undefined;
+  /** Read-only debt view (tests, logs). */
+  snapshot(agentId: string): DebtSnapshot | undefined;
+  /** The whole tracker, for tests that assert on its semantics. */
+  readonly tracker: DebtTracker;
+}
+
+const MAX_SEEN_CALLS = 512;
+const MAX_JOURNAL_KEYS = 256;
+
+/** The switches this hook actually resolved (the config-derived `landing` is not one of them). */
+type ResolvedSwitches = Required<Pick<NudgeSwitches, 'nudge' | 'nudgeInline' | 'nudgeSubagents' | 'refusalLatch' | 'debug'>>;
+
+/** Normalize the legacy mode spellings; `off` is the only mode this module refuses to run in. */
+function switchesOf(input: WikiNudgeMode | NudgeSwitches): ResolvedSwitches {
+  const base: NudgeSwitches = typeof input === 'string' ? { nudge: input } : input;
+  const mode = base.nudge;
+  return {
+    nudge: mode === 'off' ? 'off' : 'debt',
+    nudgeInline: base.nudgeInline ?? true,
+    nudgeSubagents: base.nudgeSubagents ?? true,
+    refusalLatch: base.refusalLatch ?? 2,
+    debug: base.debug ?? false,
+  };
+}
+
+function agentOf(value: unknown): NudgeAgent | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const candidate = value as { id?: unknown; parentSessionId?: unknown };
+  if (typeof candidate.id !== 'string' || candidate.id.length === 0) return undefined;
+  const parent = candidate.parentSessionId;
+  return typeof parent === 'string' && parent.length > 0 && parent !== candidate.id
+    ? { id: candidate.id, parentSessionId: parent }
+    : { id: candidate.id };
+}
+
+function toolNameOf(exec: unknown): string | undefined {
+  if (typeof exec !== 'object' || exec === null) return undefined;
+  const name = (exec as { name?: unknown }).name;
+  return typeof name === 'string' && name.length > 0 ? name : undefined;
+}
+
+function turnOf(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : -1;
+}
+
+function callKeyOf(exec: unknown): string | undefined {
+  if (typeof exec !== 'object' || exec === null) return undefined;
+  const record = exec as { callId?: unknown; rootCallId?: unknown };
+  for (const candidate of [record.callId, record.rootCallId]) {
+    if (typeof candidate === 'string' && candidate.length > 0) return candidate;
+  }
+  return undefined;
+}
+
+/**
+ * Re-feed a tool the tracker does not know by name but whose *definition* says
+ * it is a web tool (a future search/fetch provider, an MCP server registered
+ * under an unrelated name). The tracker's material set is name-based and
+ * deliberately conservative, so the name is rewritten into the `mcp__` family,
+ * which keeps the real name readable in the observation (`tool: 'mcp__<name>'`).
+ */
+function asMaterialExec(exec: unknown, name: string): unknown {
+  if (typeof exec !== 'object' || exec === null) return exec;
+  return { ...(exec as Record<string, unknown>), name: `mcp__${name}` };
+}
+
+function buildMessage(notice: DebtNotice): NudgeMessage {
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text: notice.text }],
+    source: { kind: NUDGE_SOURCE_KIND, form: 'notice', summary: `${NUDGE_SUMMARY} (${notice.tier})` },
+  };
+}
+
+/**
+ * Build the transport around one `DebtTracker`.
+ *
+ * Every seam is wrapped: a throwing listener would be contained by the harness,
+ * but a *silent* one is impossible to debug, so failures are logged through
+ * `logger.warn` and the seam degrades to "pass the downstream decision
+ * through" — never to a broken step loop.
+ */
+export function createCaptureNudge(options: CaptureNudgeOptions): CaptureNudge {
+  const switches = switchesOf(options.config);
+  const logger = options.logger;
+  const journal = options.journal;
+  const now = options.now ?? (() => Date.now());
+  const maxCalls = options.maxCalls ?? MAX_SEEN_CALLS;
+
+  const tracker = createDebtTracker({
+    refusalLatch: switches.refusalLatch,
+    debug: switches.debug,
+    logger,
+    now,
+    landing: landingOf(typeof options.config === 'string' ? {} : options.config),
+  });
+
+  /** child session id → its direct creator (from `subagent/start` or the agent object). */
+  const parentOf = new Map<string, string>();
+  /** The last turn number this seam saw per agent, so a turn change can be rolled. */
+  const lastTurn = new Map<string, number>();
+  /** Per family (parent + children), what was already said this turn. */
+  const familySaid = new Map<string, { turn: number; inline: boolean; full: boolean }>();
+  /** Call ids already observed, so `post-execute` and `tools/result` never double-count. */
+  const seenCalls = new Set<string>();
+  const seenObjects = new WeakSet<object>();
+  /** Journal keys already written (bounded: the journal is a receipt, not a log of logs). */
+  const journaled = new Set<string>();
+  /** Tool-definition classification cache (`web` card or not). */
+  const webCards = new Map<string, boolean>();
+  let warnedNoInlineSeam = false;
+
+  const debug = (message: string, ...args: unknown[]): void => {
+    if (!switches.debug) return;
+    try {
+      logger?.info?.(`${PLUGIN_NAME} nudge: ${message}`, ...args);
+    } catch {
+      // Logging must never break a step.
+    }
+  };
+
+  const info = (message: string, ...args: unknown[]): void => {
+    try {
+      logger?.info?.(`${PLUGIN_NAME} nudge: ${message}`, ...args);
+    } catch {
+      // Same.
+    }
+  };
+
+  const warn = (message: string, ...args: unknown[]): void => {
+    try {
+      logger?.warn?.(`${PLUGIN_NAME} nudge: ${message}`, ...args);
+    } catch {
+      // Same.
+    }
+  };
+
+  /** Remember a parent link wherever one shows up (the seam may be absent). */
+  function noteAgent(agent: NudgeAgent | undefined): string | undefined {
+    if (agent === undefined) return undefined;
+    if (agent.parentSessionId !== undefined) parentOf.set(agent.id, agent.parentSessionId);
+    return agent.id;
+  }
+
+  function familyRoot(agentId: string): string {
+    let current = agentId;
+    const walked = new Set<string>([current]);
+    for (;;) {
+      const parent = parentOf.get(current);
+      if (parent === undefined || walked.has(parent)) return current;
+      walked.add(parent);
+      current = parent;
+    }
+  }
+
+  /**
+   * Claim one notice tier for the agent's family this turn. The tracker already
+   * guarantees one per *agent*; this narrows it to the family, so a parent and
+   * the subagent it delegated to cannot both remind about the same research.
+   */
+  function claimFamilyTier(agentId: string, tier: 'inline' | 'full', turn: number): boolean {
+    const root = familyRoot(agentId);
+    const said = familySaid.get(root);
+    if (said === undefined || said.turn !== turn) {
+      familySaid.set(root, { turn, inline: tier === 'inline', full: tier === 'full' });
+      return true;
+    }
+    if (said[tier]) return false;
+    said[tier] = true;
+    return true;
+  }
+
+  /** Should this call be counted at all as material, judged by the tool *definition*? */
+  function rendersWeb(name: string): boolean {
+    if (isMaterialTool(name)) return true;
+    const cached = webCards.get(name);
+    if (cached !== undefined) return cached;
+    let verdict = false;
+    try {
+      const definition = options.resolveTool?.(name) as
+        | {
+          presentResult?: (args: unknown, result: { content: unknown[]; isError: boolean }) => { card?: unknown } | undefined;
+          presentCall?: (args: unknown) => { card?: unknown } | undefined;
+        }
+        | undefined;
+      const rendered = definition?.presentResult?.({}, { content: [], isError: false })?.card
+        ?? definition?.presentCall?.({})?.card;
+      verdict = rendered === 'web';
+    } catch (error) {
+      debug('tool classification failed for %s: %s', name, error instanceof Error ? error.message : String(error));
+    }
+    webCards.set(name, verdict);
+    return verdict;
+  }
+
+  /** Is this a call whose outcome is worth a line in the log even when quiet? */
+  function interesting(name: string): boolean {
+    return isWriteTool(name) || name === SEARCH_TOOL_NAME || isMaterialTool(name) || name.startsWith('wiki_') || rendersWeb(name);
+  }
+
+  /** One call, seen once — whichever seam gets there first. */
+  function firstSighting(exec: unknown): boolean {
+    const key = callKeyOf(exec);
+    if (key !== undefined) {
+      if (seenCalls.has(key)) return false;
+      seenCalls.add(key);
+      if (seenCalls.size > maxCalls) {
+        const oldest = seenCalls.values().next().value;
+        if (oldest !== undefined) seenCalls.delete(oldest);
+      }
+      return true;
+    }
+    if (typeof exec !== 'object' || exec === null) return true;
+    if (seenObjects.has(exec)) return false;
+    seenObjects.add(exec);
+    return true;
+  }
+
+  /** Record the URLs one call produced. Two at most: a receipt, not a corpus. */
+  function recordJournal(agentId: string, material: readonly MaterialObservation[]): void {
+    if (journal === undefined || material.length === 0) return;
+    const snapshot = tracker.snapshot(agentId);
+    const turn = snapshot?.turn ?? -1;
+    const ts = new Date(now()).toISOString();
+    const records: JournalRecord[] = [];
+    // The first two sources are the ones the model actually saw first.
+    for (const item of material.slice(0, 2)) {
+      const key = `${item.url ?? ''}\u0000${item.title ?? ''}`;
+      if (item.url === undefined || journaled.has(key)) continue;
+      journaled.add(key);
+      if (journaled.size > MAX_JOURNAL_KEYS) {
+        const oldest = journaled.values().next().value;
+        if (oldest !== undefined) journaled.delete(oldest);
+      }
+      records.push({
+        ts,
+        kind: 'web',
+        agent: agentId,
+        ...(turn < 0 ? {} : { turn }),
+        ...(item.url === undefined ? {} : { url: item.url }),
+        ...(item.title === undefined ? {} : { title: item.title }),
+        ...(item.snippet === undefined ? {} : { snippet: item.snippet }),
+      });
+    }
+    if (records.length === 0) return;
+    try {
+      void journal.append(records).catch((error: unknown) => {
+        warn('journal append failed: %s', error instanceof Error ? error.message : String(error));
+      });
+    } catch (error) {
+      warn('journal append threw: %s', error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  /**
+   * The one observation path. Returns the inline message to attach when this
+   * call created debt and the family has not been told yet this turn.
+   */
+  function observe(exec: unknown, result: unknown, channel: 'post' | 'result'): NudgeMessage | undefined {
+    if (!firstSighting(exec)) {
+      debug('duplicate %s observation ignored (call %s)', channel, callKeyOf(exec) ?? 'unknown');
+      return undefined;
+    }
+    const agent = agentOf((exec as { agent?: unknown } | undefined)?.agent);
+    const agentId = noteAgent(agent);
+    const name = toolNameOf(exec);
+    if (agentId === undefined || name === undefined) {
+      debug('ignored a tool result without a resolvable agent or name (channel %s)', channel);
+      return undefined;
+    }
+
+    const known = isWriteTool(name) || name === SEARCH_TOOL_NAME || isMaterialTool(name);
+    /** Recognised only by its definition: re-feed the tracker under the `mcp__` family. */
+    const byDefinition = !known && rendersWeb(name);
+    const submitted = byDefinition ? asMaterialExec(exec, name) : exec;
+
+    if (channel === 'result' && (byDefinition || isMaterialTool(name))) {
+      if (!warnedNoInlineSeam) {
+        warnedNoInlineSeam = true;
+        warn('this host has no usable tools/post-execute for %s: capture debt is still tracked, but the same-step hint is unavailable', name);
+      }
+    }
+
+    const subagent = parentOf.has(agentId);
+    // The tracker only claims its inline notice when inline delivery is possible;
+    // an excluded subagent must not burn the family's one hint.
+    const inlineEnabled = channel === 'post' && switches.nudgeInline && (!subagent || switches.nudgeSubagents);
+    const seenBefore = tracker.snapshot(agentId)?.material.length ?? 0;
+    const outcome = tracker.observe(submitted, result, inlineEnabled);
+    const reason = tracker.lastReason();
+
+    // `nudgeSubagents: false` must not mean "the child's research is free". Debt is
+    // per agent, so an excluded child's call is mirrored onto its family root: the
+    // child stays quiet (nobody is waiting on it) while the parent — the agent the
+    // user is actually talking to — carries the debt and gets the reminder when its
+    // own turn composes the answer. Inline stays disabled here for the same reason.
+    if (subagent && !switches.nudgeSubagents) {
+      const root = familyRoot(agentId);
+      if (root !== agentId) {
+        try {
+          const mirrored = {
+            name,
+            arguments: (submitted as { arguments?: unknown } | undefined)?.arguments ?? {},
+            agent: { id: root },
+            callId: `mirror:${callKeyOf(exec) ?? `${agentId}:${name}`}`,
+          };
+          tracker.observe(mirrored, result, false);
+          debug('mirrored %s from %s onto family root %s', name, agentId, root);
+        } catch (error) {
+          debug('mirror to family root failed: %s', error instanceof Error ? error.message : String(error));
+        }
+      }
+    }
+
+    // A receipt for the journal: the debt is what makes the material worth
+    // recording, so this runs whenever the tracker counted a source. Only the
+    // entries this very call added are filed (the tracker's list spans the turn).
+    if (outcome.material) {
+      const material = tracker.snapshot(agentId)?.material ?? [];
+      recordJournal(agentId, material.length > seenBefore ? material.slice(seenBefore) : material);
+    }
+
+    if (outcome.notice === undefined) {
+      if (interesting(name)) {
+        const snapshot = tracker.snapshot(agentId);
+        info(
+          'quiet: %s (agent=%s turn=%d owed=%s wrote=%s material=%d queries=%d refusals=%d)',
+          describeQuiet(reason, { subagent, material: outcome.material, channel }),
+          agentId,
+          snapshot?.turn ?? -1,
+          String(snapshot?.owed ?? false),
+          String(snapshot?.wrote ?? false),
+          snapshot?.material.length ?? 0,
+          snapshot?.queries.length ?? 0,
+          snapshot?.refusals ?? 0,
+        );
+      }
+      return undefined;
+    }
+
+    if (!claimFamilyTier(agentId, 'inline', outcome.notice.debt.turn)) {
+      info('suppressed: inline (reason=family-duplicate agent=%s family=%s turn=%d)', agentId, familyRoot(agentId), outcome.notice.debt.turn);
+      return undefined;
+    }
+    info(
+      'fired: inline (agent=%s turn=%d material=%d queries=%d wrote=%s refusals=%d)',
+      agentId,
+      outcome.notice.debt.turn,
+      outcome.notice.debt.material.length,
+      outcome.notice.debt.queries.length,
+      String(outcome.notice.debt.wrote),
+      outcome.notice.debt.refusals,
+    );
+    if (switches.debug) {
+      debug('inline debt detail: queries=%o material=%o', outcome.notice.debt.queries, outcome.notice.debt.material);
+    }
+    return buildMessage(outcome.notice);
+  }
+
+  function describeQuiet(
+    reason: NoticeReason | undefined,
+    context: { subagent: boolean; material: boolean; channel: 'post' | 'result' },
+  ): string {
+    if (context.subagent && !switches.nudgeSubagents) return 'subagent-off';
+    if (reason !== undefined) return reason;
+    if (!context.material) return 'no-material';
+    return context.channel === 'result' ? 'no-inline-seam' : 'not-owed';
+  }
+
+  return {
+    tracker,
+
+    onSubagentStart(info_: unknown): void {
+      try {
+        if (info_ === null || typeof info_ !== 'object') return;
+        const record = info_ as { id?: unknown; childId?: unknown; parentSessionId?: unknown };
+        const child = [record.childId, record.id].find((value): value is string => typeof value === 'string' && value.length > 0);
+        const parent = record.parentSessionId;
+        if (child === undefined || typeof parent !== 'string' || parent.length === 0) return;
+        parentOf.set(child, parent);
+        debug('subagent %s belongs to %s', child, parent);
+      } catch (error) {
+        warn('subagent tracking failed: %s', error instanceof Error ? error.message : String(error));
+      }
+    },
+
+    onToolResult(exec: unknown, result: unknown): void {
+      try {
+        observe(exec, result, 'result');
+      } catch (error) {
+        warn('tools/result observation failed: %s', error instanceof Error ? error.message : String(error));
+      }
+    },
+
+    onPostExecute(exec: unknown, result: unknown, downstream: ToolDecision): ToolDecision {
+      try {
+        const message = observe(exec, result, 'post');
+        if (message === undefined) return downstream;
+        const existing = Array.isArray(downstream.additionalContexts) ? downstream.additionalContexts : [];
+        // Spread the downstream decision and replace only that one field, so a
+        // decision field newer than this plugin survives us.
+        return { ...downstream, additionalContexts: [...existing, message] };
+      } catch (error) {
+        warn('tools/post-execute fold failed: %s', error instanceof Error ? error.message : String(error));
+        return downstream;
+      }
+    },
+
+    onPreStep(payload: unknown, downstream: EnterDecision | undefined): EnterDecision | undefined {
+      try {
+        const agent = agentOf((payload as { agent?: unknown } | undefined)?.agent);
+        const agentId = noteAgent(agent);
+        if (agentId === undefined) {
+          debug('pre-step without a resolvable agent: nothing to fold');
+          return downstream;
+        }
+        if (downstream === undefined || downstream.kind !== 'enter') {
+          // A vetoed (or absent) step consumed nothing, so the debt stays owed
+          // and the next step that does enter gets the reminder.
+          return downstream;
+        }
+        const turn = turnOf((payload as { turn?: unknown } | undefined)?.turn);
+        const previous = lastTurn.get(agentId);
+        if (previous === undefined) {
+          // First step we see for this agent: adopt the turn but keep whatever
+          // was already observed (a tool result can arrive before us).
+          lastTurn.set(agentId, turn);
+        } else if (previous !== turn) {
+          lastTurn.set(agentId, turn);
+          tracker.roll(agentId, turn);
+          debug('rolled agent %s to turn %d', agentId, turn);
+        }
+        if (parentOf.has(agentId) && !switches.nudgeSubagents) {
+          // `nudgeSubagents: false` means the user hears from the agent they are
+          // waiting on. The child's own calls were mirrored onto this family's
+          // root while they happened (see `observe`), so the parent carries the
+          // debt and is the one that speaks.
+          info('suppressed: full (reason=subagent-off agent=%s turn=%d family=%s)', agentId, turn, familyRoot(agentId));
+          return downstream;
+        }
+        const notice = tracker.beforeAnswer(agentId, turn);
+        const reason = tracker.lastReason();
+        if (notice === undefined) {
+          const snapshot = tracker.snapshot(agentId);
+          info(
+            'quiet: full (reason=%s agent=%s turn=%d owed=%s wrote=%s material=%d queries=%d refusals=%d)',
+            reason ?? 'no-debt',
+            agentId,
+            turn,
+            String(snapshot?.owed ?? false),
+            String(snapshot?.wrote ?? false),
+            snapshot?.material.length ?? 0,
+            snapshot?.queries.length ?? 0,
+            snapshot?.refusals ?? 0,
+          );
+          return downstream;
+        }
+        if (!claimFamilyTier(agentId, 'full', turn)) {
+          info('suppressed: full (reason=family-duplicate agent=%s family=%s turn=%d)', agentId, familyRoot(agentId), turn);
+          return downstream;
+        }
+        info(
+          'fired: full (agent=%s turn=%d material=%d queries=%d wrote=%s refusals=%d)',
+          agentId,
+          turn,
+          notice.debt.material.length,
+          notice.debt.queries.length,
+          String(notice.debt.wrote),
+          notice.debt.refusals,
+        );
+        if (switches.debug) {
+          debug('stats=%o notice=%s', options.stats ?? {}, notice.text);
+        }
+        // Never mutate the downstream batch — the harness freezes what it publishes.
+        const messages = [...(Array.isArray(downstream.messages) ? downstream.messages : []), buildMessage(notice)];
+        return { ...downstream, messages };
+      } catch (error) {
+        warn('agent/pre-step fold failed: %s', error instanceof Error ? error.message : String(error));
+        return downstream;
+      }
+    },
+
+    snapshot(agentId: string): DebtSnapshot | undefined {
+      return tracker.snapshot(agentId);
+    },
+  };
+}
+
 function asDisposer(result: (() => void) | void): () => void {
   return typeof result === 'function' ? result : () => undefined;
 }
 
-/**
- * Wire the watcher into the harness event seam. Returns a disposer. With
- * `mode: 'off'` no listener is registered at all, so a deployment that does
- * not want this behaviour pays nothing for it.
- */
-export function registerNudgeHook(host: NudgeHost, mode: WikiNudgeMode, stats: WikiPromptStats): () => void {
-  if (mode !== 'next-step' || typeof host.on !== 'function') return () => undefined;
+/** Register one seam defensively: a host that rejects it must not fail activation. */
+function listen(host: NudgeHost, event: string, handler: (...args: any[]) => unknown, disposers: (() => void)[]): void {
+  if (typeof host.on !== 'function') return;
+  try {
+    disposers.push(asDisposer(host.on(event, handler)));
+  } catch (error) {
+    host.logger?.warn?.(
+      'dsh-llm-wiki nudge: this host rejected the %s seam (%s); continuing without it',
+      event,
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}
 
-  // Subagents are tracked so the reminder lands on the agent the user is
-  // waiting on. `subagent/start` is the seam the bundled hooks plugins use;
-  // when it is unavailable every agent is watched, which is harmless.
-  const subagents = new WeakSet<object>();
-  const agents = (): Map<string, object> | undefined => {
-    const service = host.get?.('agents', false);
-    return typeof (service as { get?: unknown } | undefined)?.get === 'function'
-      ? (service as unknown as Map<string, object>)
-      : undefined;
+/**
+ * Wire the capture-debt nudge into the harness event seams. Returns a disposer.
+ *
+ * With `nudge: 'off'` no listener is registered at all, so a deployment that
+ * does not want this behaviour pays nothing for it.
+ *
+ * `config` accepts either the resolved `WikiConfig` (0.5: the tracker needs the
+ * latch size, the subagent switch, the inline switch and the debug flag) or a
+ * bare {@link WikiNudgeMode} string, so the older call shape keeps working.
+ */
+export function registerNudgeHook(
+  host: NudgeHost,
+  config: WikiNudgeMode | WikiConfig,
+  stats: WikiPromptStats,
+  deps?: NudgeDeps,
+): () => void {
+  const switches = switchesOf(config);
+  if (switches.nudge === 'off' || typeof host.on !== 'function') return () => undefined;
+
+  const resolveTool = (name: string): unknown => {
+    try {
+      const tools = host.get?.('tools', false) as { get?: (toolName: string) => unknown } | undefined;
+      return typeof tools?.get === 'function' ? tools.get(name) : undefined;
+    } catch (error) {
+      // A tool lookup must never be able to lose an observation.
+      host.logger?.warn?.(
+        'dsh-llm-wiki nudge: tool lookup for %s failed: %s',
+        name,
+        error instanceof Error ? error.message : String(error),
+      );
+      return undefined;
+    }
   };
 
-  const disposers: (() => void)[] = [
-    asDisposer(host.on('subagent/start', (info: { id?: unknown }) => {
-      try {
-        const child = info !== null && typeof info === 'object' && typeof info.id === 'string' ? agents()?.get(info.id) : undefined;
-        if (child !== undefined) subagents.add(child);
-      } catch (error) {
-        host.logger?.warn?.('dsh-llm-wiki nudge: could not track subagent: %s', String(error));
-      }
-    })),
-  ];
+  const nudge = createCaptureNudge({
+    // The full config, not `switches`: the tracker words the fallback reminder from
+    // `capturePolicy` / `approval` (`landingOf`), and `switchesOf` deliberately drops
+    // both — it answers "should this module run", not "where does a capture land".
+    config,
+    stats,
+    logger: host.logger,
+    ...(deps?.journal === undefined ? {} : { journal: deps.journal }),
+    resolveTool,
+  });
 
-  const watcher = createNudgeWatcher({ stats, logger: host.logger, excluded: subagents });
+  const disposers: (() => void)[] = [];
 
-  disposers.push(
-    // Observation rides the emit, not the `tools/post-execute` waterfall: the
-    // counters are read-only interest in the outcome, and an emit keeps a
-    // throwing listener inside the harness's own containment instead of the
-    // step's decision path.
-    asDisposer(host.on('tools/result', (exec: unknown) => {
-      watcher.onToolResult(exec as ToolResultPayload | undefined);
-    })),
-    // Delegate to the listeners behind us first, then fold our context into
-    // whatever decision they produced (see the module note on waterfall order).
-    asDisposer(host.on('agent/pre-step', async (payload: unknown, next: unknown) => {
-      const downstream = typeof next === 'function'
-        ? (await (next as () => Promise<EnterDecision | undefined>)())
-        : undefined;
-      return watcher.onPreStep(payload as TurnPayload | undefined, downstream);
-    })),
-  );
+  // `tools/post-execute` is the only seam that can hand the model a hint
+  // *with the tool result that created the debt*. Delegate to the listeners
+  // behind us first, then fold our context into whatever decision they produced
+  // (see the module note on waterfall order).
+  listen(host, 'tools/post-execute', async (exec: unknown, result: unknown, next: unknown) => {
+    const downstream = typeof next === 'function'
+      ? (await (next as (() => Promise<ToolDecision>))())
+      : ({ kind: 'accept' } as ToolDecision);
+    return nudge.onPostExecute(exec, result, downstream);
+  }, disposers);
+
+  // Pure observation, kept as the fallback for hosts without the seam above.
+  // Both channels de-duplicate on the call id, so nothing is counted twice.
+  listen(host, 'tools/result', (exec: unknown, result: unknown) => {
+    nudge.onToolResult(exec, result);
+  }, disposers);
+
+  // Who a subagent belongs to, so a parent and its child never both nag.
+  listen(host, 'subagent/start', (info: unknown) => {
+    nudge.onSubagentStart(info);
+  }, disposers);
+
+  // The fallback reminder, folded into the step where the answer is composed.
+  listen(host, 'agent/pre-step', async (payload: unknown, next: unknown) => {
+    const downstream = typeof next === 'function'
+      ? (await (next as (() => Promise<EnterDecision | undefined>))())
+      : undefined;
+    return nudge.onPreStep(payload, downstream);
+  }, disposers);
 
   return () => {
     for (const dispose of disposers) {

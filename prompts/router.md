@@ -17,12 +17,22 @@ product, or technical questions likely to recur, call `wiki_search` first:
   with `wiki_mutate` (UPDATE / LINK), never by re-creating; a different subject
   that merely rhymes with yours → skip the page and CREATE its own page. Do not
   fold an unrelated subject into an existing page just because coverage said so.
-- coverage `low` / `none` → run the normal web search, then persist the
-  result (see extraction and mutation playbooks below).
+- coverage `low` / `none` → run the normal web search, then capture what you
+  learned with `wiki_capture({subject, gist, url})` (see extraction). One call
+  files the card and the page.
+- coverage `staged` → only a *pending proposal* matches: the knowledge exists but
+  is not approved yet. Do not re-fetch and do not capture it again — tell the
+  user what is waiting and call `wiki_review` (`action: "list"` to show it,
+  default to promote) so it goes live. `pending_total` says how much is queued.
+- coverage `evidence` → only the acquisition journal matches: this subject was
+  fetched before and never written up. The `evidence[]` rows carry the URL,
+  title and a snippet. `wiki_capture` with that URL now; then search again.
 
 `wiki_search` returns a router verdict (coverage / use_wiki / need_web /
 advice). It is deterministic and advisory — you stay the authority, and on a
-`partial` verdict the reading of the evidence is explicitly your call. Freshness
+`partial` verdict the reading of the evidence is explicitly your call. The
+`staged` and `evidence` labels are annotations, not coverage: nothing in
+`staging/` or in the journal may be cited as if it were a page. Freshness
 matters: an `aging` or `stale` top hit must be verified against a current
 source before you rely on time-sensitive claims.
 

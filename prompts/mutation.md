@@ -1,5 +1,13 @@
 # DSH-Wiki · Incremental Mutation
 
+**Default first move: `wiki_capture({subject, gist, url})`.** It files the source
+card, a templated page, the `sources:` edge and an evidence-derived admission
+verdict in one call, appends when the subject already has a page (`page_id`), and
+answers with a one-line receipt. Reach for `wiki_mutate` below when the write
+needs what a capture cannot decide: a structured body, several pages, a merge, a
+link, a deprecation, or an admission score you want to set yourself. Use
+`wiki_source_save` alone only when you are recording provenance with no page yet.
+
 Wiki updates are minimal diffs via `wiki_mutate`, never whole-wiki rewrites:
 
 - create — a genuinely new page. Requires `admission` scores (see extraction);
@@ -42,7 +50,8 @@ Every write answers with `graph`, because a write is where a page gains edges:
 - A `notes` line about "no outgoing edge" is the graph telling you the page will
   be unreachable: link it on purpose, or merge it into where it belongs.
 
-The write gate (`wiki.approval`, default `staging`):
+The write gate (`wiki.approval`, default `staging`; `wiki.capturePolicy` governs
+`wiki_capture` separately — `stage` default, `inline`, `off`):
 - A gated call answers `staged` per op and writes nothing live. Read back
   `staged_as` — that pending id is what later gets promoted.
 - Fill `why` (1-2 sentences) on every op and on `wiki_source_save`. It is the

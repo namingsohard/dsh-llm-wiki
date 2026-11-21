@@ -86,6 +86,30 @@ describe('page-format', () => {
     const text = serializePage(samplePage(), 'body\n').replace('---\nbody', 'future: 42\n---\nbody');
     expect(() => parsePage(text, 'inline')).not.toThrow();
   });
+
+  it('round-trips aliases without disturbing tags, links or sources', () => {
+    const page = samplePage({ aliases: ['调月梨音', '調月リオン', 'Tsukatsuki Rio', '蔚蓝档案'] });
+    const text = serializePage(page, page.body);
+    expect(text).toContain('aliases: [');
+    const parsed = parsePage(text, 'inline');
+    expect(parsed.aliases).toEqual(['调月梨音', '調月リオン', 'Tsukatsuki Rio', '蔚蓝档案']);
+    // The fields that were already there keep their exact meaning.
+    expect(parsed.tags).toEqual(['llm', 'context']);
+    expect(parsed.links).toEqual([{ target: 'transformer' }, { target: 'dsh', relation: 'used by' }]);
+    expect(parsed.sources).toEqual(['src-20260203-abcd1234']);
+    expect(parsed.body).toBe(page.body);
+  });
+
+  it('writes no aliases line for a page that has none', () => {
+    const text = serializePage(samplePage(), 'body\n');
+    expect(text).not.toContain('aliases:');
+    expect(parsePage(text, 'inline').aliases).toBeUndefined();
+  });
+
+  it('keeps hand-written aliases a human typed by hand', () => {
+    const text = serializePage(samplePage(), 'body\n').replace('links:', 'aliases: [蔚蓝档案, "Rio 調月"]\nlinks:');
+    expect(parsePage(text, 'inline').aliases).toEqual(['蔚蓝档案', 'Rio 調月']);
+  });
 });
 
 describe('markdown-store', () => {

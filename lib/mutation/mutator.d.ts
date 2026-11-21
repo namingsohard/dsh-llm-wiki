@@ -47,6 +47,23 @@ export interface MutateOutcome {
     /** Graph feedback for the batch, when graph reporting is enabled. */
     graph: GraphFeedback;
 }
+/**
+ * A mutation op with the write path's internal append switch.
+ *
+ * `body` normally replaces the page body wholesale, which is right for a model
+ * that just read the page and wrong for a capture: `wiki_capture` has a gist,
+ * not a page, and asking it to re-emit the whole body is exactly the kind of
+ * expensive, lossy round-trip that made capturing rare. `append: true` says
+ * "join this text onto what is there, at apply time" — so a page edited between
+ * staging and promotion keeps its edits.
+ *
+ * Deliberately NOT part of the model-facing `wiki_mutate` schema (an extra
+ * property there would be paid for on every call by every task); only
+ * `wiki_capture` sets it, and `types.ts` stays the contract it was.
+ */
+export interface AppendOp extends MutationOp {
+    append?: boolean;
+}
 export declare class Mutator {
     private readonly store;
     private readonly config;

@@ -22,6 +22,20 @@ export function walk(dir) {
   return out;
 }
 
+/**
+ * Files a seam may be read out of: the shipped artifact, not the sources.
+ *
+ * Up to 0.2.1 the published tarballs carried only `lib/`. From 0.2.2 they carry
+ * the TypeScript sources next to it, so `src/plugin-compatibility.ts` restates
+ * what `lib/index.js` already says — in single quotes instead of double. Reading
+ * both halves a seam twice makes every seam look reworded, and the quoting
+ * difference makes the comparison depend on which file was read first. The host
+ * loads `lib/`; that is the half a seam lives in.
+ */
+function shippedFiles(dir) {
+  return walk(dir).filter((file) => !/^src[\\/]/.test(relative(dir, file)));
+}
+
 /** One seam = a package plus the exact declaration text the plugin relies on. */
 export const SEAMS = [
   ['gate: prerelease-aware satisfies', 'dsh-app-boot', /semver\.satisfies\(runtimeVersion, range, \{ includePrerelease: true \}\)/],
@@ -31,13 +45,35 @@ export const SEAMS = [
   ['session: format version', 'dsh-session', /export const SESSION_FORMAT_VERSION = \d+;/],
   ['session v4: producer kind rewrite', 'dsh-session-format-v3-to-v4', /return `plugin:\$\{plugin\}`;/],
   ['session v4: retired plugin wrapper refused', 'dsh-session-format-v3-to-v4', /requires a producer-owned source kind/],
-  ['events: tools/result declaration', 'dsh-tools', /'tools\/result'\(this: Scoped<ToolRuntime>, exec: Readonly<ToolExecution>, result: Readonly<ToolExecutionResult>\): undefined;/],
-  ['events: tools/execute still waterfall (unchanged)', 'dsh-tools', /'tools\/execute'\(this: Scoped<ToolRuntime>/],
+  // The receiver type was renamed `ToolRuntime` -> `ToolsService` in 0.2.2 and the
+  // event block moved out of `lib/types/index.d.ts` into `lib/types/events.d.ts`.
+  // Neither is a contract change for a listener: what matters is the event name,
+  // the two parameters, and the return type — so those are the capture, and the
+  // receiver calls (which move by design) are outside it.
+  ['events: tools/result declaration', 'dsh-tools', /'tools\/result'\(this: Scoped<\w+>, (exec: Readonly<ToolExecution>, result: Readonly<ToolExecutionResult>\): undefined;)/],
+  // The seam the inline notice rides: `tools/post-execute` is a waterfall whose
+  // `PostToolDecision` may carry `additionalContexts`, which is how a hint lands
+  // in the very tool result that created the capture debt (no extra step, no
+  // extra turn). The receiver type moved `ToolRuntime` -> `ToolsService` in 0.2.2
+  // (same as `tools/result`), so only the event name, the two parameters and the
+  // decision/return types are pinned. Both matter: the waterfall shape is what
+  // lets the plugin append instead of replace, and `additionalContexts` is what
+  // makes the hint visible at all.
+  ['events: tools/post-execute declaration', 'dsh-tools', /'tools\/post-execute'\(this: Scoped<\w+>, (exec: ToolExecution, result: Readonly<ToolExecutionResult>, next: \(\) => Promise<PostToolDecision>\): Promise<PostToolDecision>;)/],
+  ['post-execute: PostToolDecision carries additionalContexts', 'dsh-tools', /additionalContexts\?: UserMessage\[\];/],
+  ['events: tools/execute still waterfall (unchanged)', 'dsh-tools', /'tools\/execute'\(this: Scoped<\w+>, (exec: ToolDispatchExecution, next: \(\) => Promise<ToolExecutionResult>\): Promise<ToolExecutionResult>;)/],
   ['tool dsl: defineTool', 'dsh-tools', /export declare function defineTool/],
   ['tool dsl: concludesTurn marker', 'dsh-tools', /readonly concludesTurn\?: true;/],
   ['events: agent/pre-step declaration', 'dsh-agent', /'agent\/pre-step'\(this: Scoped<Agent>/],
   ['decision: enter branch fields', 'dsh-agent', /startsRequestSeries\?: true;/],
   ['events: subagent/start declaration', 'dsh-subagent', /'subagent\/start'\(this: Scoped<SubagentRuntime>, info: SubagentRunInfo\): void;/],
+  // The web tools, because the nudge reads their results (`tools/result` gives it
+  // `exec.arguments` and `result.value`): the names are what the watch keys off and
+  // the argument object is what it quotes back to the model.
+  ['web tool: web_search registration', 'dsh-tool-web', /name: "web_search",/],
+  ['web tool: web_fetch registration', 'dsh-tool-web', /name: "web_fetch",/],
+  ['web tool: web_search arguments { queries: string[] }', 'dsh-tool-web', /parameters: \{ queries: \{|\bqueries: string\[\];/],
+  ['web tool: web_fetch arguments { url: string }', 'dsh-tool-web', /parameters: \{ url: \{|\burl: string;/],
   ['prompt: TOOL_WEB_SEARCH order anchor', 'dsh-system-prompt', /readonly TOOL_WEB_SEARCH: (\d+);/],
   ['prompt: SUBAGENT_DELEGATION context anchor', 'dsh-system-prompt', /readonly SUBAGENT_DELEGATION: (\d+);/],
   ['prompt: section/context API', 'dsh-system-prompt', /getSectionOrder\(name: PromptSectionOrderName\): number;|getContextOrder\(name: PromptContextOrderName\): number;|context\(context: PromptContext\): \(\) => void;/],
@@ -48,26 +84,87 @@ export const SEAMS = [
   ['client seat: right sidebar tabs service', 'dsh-client-ui-sidebar-right', /sidebarRightTabs/],
   ['client seat: tab definition shape', 'dsh-client-ui-sidebar-right', /register\(definition: SidebarRightTabDefinition\): \(\) => void;|readonly guide\?: readonly SidebarRightGuideEntry\[\];|readonly priority\?: SidebarRightTabPriority;/],
   ['client seat: pane tab slot', 'dsh-client-ui-sidebar-right', /sidebar\.right\.pane\.tab/],
-  ['web surface: WebRoute exact + register', 'dsh-host-webserver', /export type WebRouteKind = 'exact' \| 'prefix';|register\(route: WebRoute\): \(\) => void;/],
+  // 0.2.2 widened the parameter to `WebRoute | WebResourceRoute`; this plugin passes
+  // a plain `WebRoute`, which both shapes accept, so the parameter is outside the
+  // capture and only the dispose-function return type is pinned. The widened shape
+  // itself is printed under OBSERVATIONS.
+  ['web surface: WebRoute exact + register', 'dsh-host-webserver', /(export type WebRouteKind = 'exact' \| 'prefix';)|register\(route: WebRoute(?:\s*\|\s*\w+)*\)(: \(\) => void;)/],
   ['trust fence: requestRejection shape', 'dsh-client-connection', /requestRejection\(request: ConnectionTrustRequest\): ConnectionRequestRejection;|export type ConnectionRequestRejection = 401 \| 403 \| undefined;/],
   ['client store: defineStore contract', 'dsh-client-store', /export type DefineStore = |export declare function defineStore/],
   ['client module id: ui-session', 'dsh-client-ui-session', /@deepseek-ai\/dsh-client-ui-session/],
 ];
 
+/**
+ * Things that must **not** appear, where a match is the finding.
+ *
+ * `SEAMS` can only say "this text is still here". The nudge depends just as much on
+ * something staying *absent*: `concludesTurn` on a web tool would end the turn the
+ * moment the model searched, and a nudge that only fires at the next step would then
+ * never run. A seam that cannot express absence would let that land silently.
+ */
+export const ABSENCES = [
+  ['web tool: searching does not conclude the turn', 'dsh-tool-web', /concludesTurn/],
+];
+
+/**
+ * The state of a seam that moves by design, printed so the report shows the truth
+ * on the day it ran, and never a finding: the plugin does not read these.
+ *
+ * `when:` is how 0.2.2 gates the web tools per step — `web_search` is admitted to a
+ * model step only while `ctx.web.searchReady(provider)` says yes, which is why a
+ * missing web tool is not automatically a seam failure on that host. `tools/result`
+ * prints its live receiver type so the 0.2.2 rename stays visible without failing.
+ */
+export const OBSERVATIONS = [
+  ['web tool: per-step admission gate `when: ctx.web.searchReady(...)`', 'dsh-tool-web', /when: \(\{ modelSelection \}\) => ctx\.web\.(?:search|fetch)Ready\(/],
+  ['web tool: per-call caps', 'dsh-tool-web', /const WEB_SEARCH_MAX_(?:RESULTS|QUERIES) = \d+;/],
+  ['events: tools/result receiver type', 'dsh-tools', /'tools\/result'\(this: Scoped<(\w+)>/],
+  ['web surface: WebRoute register parameter', 'dsh-host-webserver', /register\(route: ([^)]*)\): \(\) => void;/],
+];
+
 /** The extracted tree of one host version, or undefined when it was never fetched. */
 export const dirOf = (version, pkg) => join(data, version, pkg);
 
-/** Every line in `dir` matching `pattern`, as `<relpath>:<line>| <text>` (empty when the tree is absent). */
-export function findSeam(dir, pattern) {
+/**
+ * The text a pattern pins, line by line: `{ where, line, match }`.
+ *
+ * `match` is the matched substring, not the whole line, and that is what a seam is
+ * compared by — or, when the pattern has capture groups, the joined groups: a seam
+ * that names a part of the line is saying "the receiver type may move, this may not".
+ * The line is only what a human reads in the report. Comparing whole lines breaks on
+ * every host release that minifies a client bundle into one long line or swaps the
+ * quoting: the seam is still there, byte for byte, but the line around it is not.
+ * Comparing the matched text — and only the distinct matches — makes the comparison
+ * about the declaration the plugin reads, which is the thing that actually has to hold.
+ */
+export function hitsOf(dir, pattern) {
   const hits = [];
-  for (const file of walk(dir)) {
+  for (const file of shippedFiles(dir)) {
     const lines = readFileSync(file, 'utf8').split('\n');
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i].trim();
-      if (pattern.test(line)) hits.push(`${relative(dir, file)}:${i + 1}| ${line.slice(0, 150)}`);
+      const found = pattern.exec(line);
+      if (found === null) continue;
+      const groups = found.slice(1).filter((group) => group !== undefined);
+      hits.push({
+        where: `${relative(dir, file)}:${i + 1}`,
+        line: line.slice(0, 150),
+        match: groups.length > 0 ? groups.join(' | ') : found[0],
+        text: found[0],
+      });
     }
   }
   return hits;
+}
+
+/** How a set of hits reads for comparison: the distinct matched texts, in a stable order. */
+export function signature(hits) {
+  return [...new Set(hits.map((hit) => hit.match.trim()))].sort().join('\n');
+}
+
+/** Every line in `dir` matching `pattern`, as `<relpath>:<line>| <text>` (empty when the tree is absent). */
+export function findSeam(dir, pattern) {
+  return hitsOf(dir, pattern).map((hit) => `${hit.where}| ${hit.line}`);
 }
 
 /** The lines that moved between two files, as `[lineNumber, before, after]`. */
@@ -94,20 +191,47 @@ export function lineDiff(before, after, cap = 4) {
 
 /** Every seam, compared between two extracted host versions. */
 export function compareSeams(fromVersion, toVersion) {
-  const text = (hits) => hits.map((h) => h.split('| ')[1]).join('\n');
   return SEAMS.map(([label, pkg, pattern]) => {
-    const before = findSeam(dirOf(fromVersion, pkg), pattern);
-    const after = findSeam(dirOf(toVersion, pkg), pattern);
-    return { label, pkg, before, after, agree: text(before) === text(after) };
+    const before = hitsOf(dirOf(fromVersion, pkg), pattern);
+    const after = hitsOf(dirOf(toVersion, pkg), pattern);
+    return {
+      label,
+      pkg,
+      before: before.map((hit) => `${hit.where}| ${hit.line}`),
+      after: after.map((hit) => `${hit.where}| ${hit.line}`),
+      /** What was actually compared: the distinct contract text, one per line. */
+      beforeContract: signature(before),
+      afterContract: signature(after),
+      agree: signature(before) === signature(after),
+    };
   });
+}
+
+/** Things that must stay absent: any hit at either end is a finding for that host. */
+export function checkAbsences(fromVersion, toVersion) {
+  return ABSENCES.map(([label, pkg, pattern]) => ({
+    label,
+    pkg,
+    from: hitsOf(dirOf(fromVersion, pkg), pattern),
+    to: hitsOf(dirOf(toVersion, pkg), pattern),
+  }));
+}
+
+/** The state of each by-design seam in one host version, for the report only. */
+export function observeSeams(version) {
+  return OBSERVATIONS.map(([label, pkg, pattern]) => ({ label, pkg, hits: hitsOf(dirOf(version, pkg), pattern) }));
 }
 
 if (isMain) {
   const rows = SEAMS.map(([label, pkg, pattern]) => {
     const per = {};
-    for (const version of versions) per[version] = findSeam(dirOf(version, pkg), pattern);
-    const sets = versions.map((v) => per[v].map((h) => h.split('| ')[1]).join('\n'));
-    return { label, pkg, per, agree: sets.every((s) => s === sets[0]) };
+    const sigs = [];
+    for (const version of versions) {
+      const hits = hitsOf(dirOf(version, pkg), pattern);
+      per[version] = hits.map((hit) => `${hit.where}| ${hit.line}`);
+      sigs.push(signature(hits));
+    }
+    return { label, pkg, per, agree: sigs.every((s) => s === sigs[0]) };
   });
 
   for (const row of rows) {
@@ -120,10 +244,29 @@ if (isMain) {
     }
   }
 
+  console.log(`\n=== must stay absent ===`);
+  for (const [label, pkg, pattern] of ABSENCES) {
+    const hits = versions.flatMap((version) => hitsOf(dirOf(version, pkg), pattern).map((hit) => `${version} ${hit.where}| ${hit.line}`));
+    console.log(`[${hits.length === 0 ? 'ABSENT  ' : 'PRESENT '}] ${label}  (${pkg})`);
+    for (const hit of hits) console.log(`    ${hit}`);
+  }
+
+  console.log(`\n=== by design (informational, never a finding) ===`);
+  for (const [label, pkg, pattern] of OBSERVATIONS) {
+    console.log(`[OBSERVE ] ${label}  (${pkg})`);
+    for (const version of versions) {
+      const hits = hitsOf(dirOf(version, pkg), pattern);
+      console.log(`  ${version}: ${hits.length === 0 ? 'absent' : ''}`);
+      for (const hit of hits.slice(0, 3)) console.log(`    ${hit.where}| ${hit.match}`);
+    }
+  }
+
   console.log(`\n=== verdict ===`);
   const differ = rows.filter((r) => !r.agree);
   const missing = rows.filter((r) => versions.some((v) => r.per[v].length === 0));
+  const present = ABSENCES.filter(([label, pkg, pattern]) => versions.some((v) => hitsOf(dirOf(v, pkg), pattern).length > 0));
   console.log(`${rows.length} seams checked over ${versions.join(', ')}`);
   console.log(`text differs: ${differ.length ? differ.map((r) => r.label).join(' | ') : 'none'}`);
   console.log(`not found somewhere: ${missing.length ? missing.map((r) => `${r.label}`).join(' | ') : 'none'}`);
+  console.log(`forbidden text present: ${present.length ? present.map(([label]) => label).join(' | ') : 'none'}`);
 }

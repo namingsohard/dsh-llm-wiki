@@ -8,6 +8,7 @@ import { StagingQueue } from './storage/staging.js';
 import { registerWikiTools } from './tools/wiki-tools.js';
 import { registerNudgeHook } from './hooks/wiki-nudge.js';
 import { registerWikiHttp } from './browser/wiki-http.js';
+import { AcquisitionJournal } from './capture/journal.js';
 
 /**
  * DSH-Wiki — Agent Semantic Memory plugin for the DeepSeek Harness.
@@ -52,7 +53,22 @@ export function apply(ctx: Context, config?: Partial<WikiConfig>): void {
   const mutator = new Mutator(store, resolved);
 
   const prompt = createPromptSource(ctx.logger);
-  const tools = registerWikiTools(ctx, store, mutator, resolved, prompt.stats);
+
+  // The acquisition journal: a zero-model-call receipt of what the agent looked
+  // up outside the wiki. It is what makes a missed capture recoverable — the next
+  // session can see "this was researched on <day> and never distilled" instead of
+  // re-crawling. One instance is shared by the tools (which record and file) and
+  // the nudge hook (which records what the turn obtained).
+  const journal = resolved.journal
+    ? new AcquisitionJournal({
+      root,
+      maxDays: resolved.journalMaxDays,
+      snippetChars: resolved.journalSnippetChars,
+      logger: ctx.logger,
+    })
+    : undefined;
+
+  const tools = registerWikiTools(ctx, store, mutator, resolved, prompt.stats, { journal });
 
   // The human-facing side: read-only routes feeding the sidebar wiki browser
   // (client/wiki-client.js). No-op on hosts without a web surface.
@@ -90,7 +106,7 @@ export function apply(ctx: Context, config?: Partial<WikiConfig>): void {
   // the next step's input, so the turn is never extended and the user-facing
   // answer stays the last message. They are scoped to the plugin's lifetime by
   // the harness dispatcher.
-  registerNudgeHook(ctx, resolved.nudge, prompt.stats);
+  registerNudgeHook(ctx, resolved, prompt.stats, { journal });
 
   // Best-effort: create the directory skeleton at startup so an empty wiki
   // is browsable immediately. Tool calls re-ensure it defensively.
@@ -98,6 +114,14 @@ export function apply(ctx: Context, config?: Partial<WikiConfig>): void {
     async () => {
       await store.rebuildIndex();
       await tools.refresh();
+      // Retention is a housekeeping detail: never let it fail activation.
+      if (journal !== undefined) {
+        try {
+          await journal.prune();
+        } catch (error: unknown) {
+          ctx.logger?.warn?.('dsh-llm-wiki: journal prune failed: %s', error instanceof Error ? error.message : String(error));
+        }
+      }
     },
     (error: unknown) => ctx.logger?.warn?.('dsh-llm-wiki: wiki root initialization failed: %s', error instanceof Error ? error.message : String(error)),
   );

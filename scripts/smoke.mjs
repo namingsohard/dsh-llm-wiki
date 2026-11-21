@@ -3,8 +3,9 @@
 // Pass 1 runs the default write gate end to end: proposal -> staging -> user
 // approval through the harness seam -> live, searchable, grounded knowledge.
 // Pass 2 re-runs the loop with approval: "off" (direct writes) and checks the
-// link-only source card. Pass 3 simulates the agent loop around the web-access
-// nudge; pass 4 checks that `nudge: off` registers nothing.
+// link-only source card. Pass 3 simulates the agent loop around capture debt;
+// pass 4 checks that `nudge: off` registers nothing; pass 5 drives the one-call
+// capture path (`wiki_capture`) through staging into live knowledge.
 // Run with `pnpm smoke` after `pnpm build`.
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -17,7 +18,16 @@ assert.equal(name, 'wiki');
 assert.deepEqual(inject, ['tools', 'systemPrompt']);
 assert.ok(Config, 'Config schema exported');
 
-const SEVEN = ['wiki_guide', 'wiki_inspect', 'wiki_lint', 'wiki_mutate', 'wiki_review', 'wiki_search', 'wiki_source_save'];
+const EIGHT = [
+  'wiki_capture',
+  'wiki_guide',
+  'wiki_inspect',
+  'wiki_lint',
+  'wiki_mutate',
+  'wiki_review',
+  'wiki_search',
+  'wiki_source_save',
+];
 
 function makeCtx(approvalOutcome) {
   const registered = new Map();
@@ -66,7 +76,7 @@ const GOOD = { reusability: 3, stability: 3, novelty: 2, abstraction: 3 };
 {
   const wiki = await boot({}, 'allowed-once');
   try {
-    assert.deepEqual([...wiki.registered.keys()].sort(), SEVEN);
+    assert.deepEqual([...wiki.registered.keys()].sort(), EIGHT);
     assert.equal(wiki.sections.length, 1);
     assert.equal(wiki.sections[0].name, 'tool:wiki');
     const prompt = wiki.sections[0].text();
@@ -123,7 +133,13 @@ const GOOD = { reusability: 3, stability: 3, novelty: 2, abstraction: 3 };
     assert.equal(mutated.pending_total, 2);
 
     const before = await wiki.call('wiki_search', { query: 'context compaction' });
-    assert.equal(before.hits.length, 0, 'staged proposals stay invisible to retrieval');
+    // 0.5: pending proposals are visible to the search that would keep re-crawling
+    // the same subject, as a distinct verdict that can never read as `high`.
+    assert.equal(before.coverage, 'staged');
+    assert.equal(before.need_web, true, 'a staged proposal is not knowledge yet');
+    assert.equal(before.hits[0].staged, true);
+    assert.match(before.pending_note, /await the user's approval/);
+    assert.equal(before.hits[0].id, 'context-compaction');
 
     const listed = await wiki.call('wiki_review', { action: 'list' });
     assert.equal(listed.pending.length, 2);
@@ -215,36 +231,65 @@ const GOOD = { reusability: 3, stability: 3, novelty: 2, abstraction: 3 };
   }
 }
 
-// ------------------------------------------------- pass 3: next-step nudge
+// ------------------------------------------------------ pass 3: capture debt
 {
   const wiki = await boot({ approval: 'off' }, undefined);
   try {
     assert.deepEqual(
       [...wiki.handlers.keys()].sort(),
-      ['agent/pre-step', 'subagent/start', 'tools/result'],
-      'the nudge observes the step boundary and the settled tool outcome, never the turn boundary',
+      ['agent/pre-step', 'subagent/start', 'tools/post-execute', 'tools/result'],
+      'the nudge observes the tool pipeline and the step boundary, never the turn boundary',
     );
     const preStep = wiki.handlers.get('agent/pre-step');
+    // `tools/post-execute` is the waterfall that can ride the very tool result
+    // that created the debt: delegate downstream first, then add context.
+    const postExec = wiki.handlers.get('tools/post-execute');
     // `tools/result` is an emit over the frozen outcome: no `next`, no decision.
     const result = wiki.handlers.get('tools/result');
     const agent = { id: 'researcher' };
     // One and the same decision object is handed in every time: the fold must
     // never mutate it, and a broken implementation would grow this batch.
     const enter = { kind: 'enter', messages: [] };
+    const accept = { kind: 'accept' };
+    let callId = 0;
+    const tool = (toolName, value, args = {}) => ({
+      name: toolName,
+      agent,
+      arguments: args,
+      callId: `call-${(callId += 1)}`,
+      value: { value },
+    });
+    // `additionalContexts` carries messages, not bare strings.
+    const flatten = (context) => {
+      if (typeof context === 'string') return context;
+      const blocks = context?.content ?? [];
+      return blocks.map((block) => (typeof block === 'string' ? block : block.text ?? '')).join('\n');
+    };
+    const inlineText = async (exec) => {
+      const decision = await postExec(exec, exec.value, async () => accept);
+      assert.equal(decision.kind, 'accept', 'the downstream decision is returned, not replaced');
+      return (decision.additionalContexts ?? []).map(flatten).join('\n');
+    };
 
-    // quiet turn: reads only → no reminder folded in
+    // A quiet turn: the agent only reads its own workspace, so nothing is owed.
     await preStep({ agent, turn: 1 }, async () => enter);
-    assert.equal(result({ agent, name: 'read' }, { content: [] }), undefined, 'observation returns nothing');
+    assert.equal(result(tool('read', {}), tool('read', {}).value), undefined, 'observation returns nothing');
+    assert.equal(await inlineText(tool('read', {})), '', 'a workspace read is not external material');
     let decision = await preStep({ agent, turn: 1 }, async () => enter);
-    assert.equal(decision.messages.length, 0, 'a turn that never searched the web gets no reminder');
+    assert.equal(decision.messages.length, 0, 'a turn that never left the wiki gets no reminder');
 
-    // research turn that skipped the wiki: one reminder on the NEXT step, turn not extended
-    result({ agent, name: 'web_search' }, { content: [] });
-    result({ agent, name: 'web_fetch' }, { content: [] });
+    // The turn users reported: ask the wiki, get nothing, go to the web.
+    assert.equal(await inlineText(tool('wiki_search', { hits: [], coverage: 'none' }, { query: '调月梨音' })), '', 'a search is not material');
+    const hint = await inlineText(tool('web_fetch', { results: [{ url: 'https://kivo.wiki/cards/tsukatsuki-rio' }] }, { url: 'https://kivo.wiki/cards/tsukatsuki-rio' }));
+    assert.match(hint, /wiki_capture/, 'the hint names the one call that pays the debt');
+    assert.ok(hint.length <= 160, `the inline hint must stay tiny, got ${hint.length} chars`);
+    assert.ok(!/search again|再搜/i.test(hint), 'the hint must not invite a second search');
+
     decision = await preStep({ agent, turn: 1 }, async () => enter);
     assert.equal(decision.messages.length, 1, 'one reminder folded into the next step');
-    assert.match(decision.messages[0].content[0].text, /2 web call\(s\)/, 'the reminder counts the web calls');
-    assert.match(decision.messages[0].content[0].text, /wiki_search/, 'the reminder names the call to make');
+    const text = decision.messages[0].content[0].text;
+    assert.match(text, /wiki_capture\(/, 'the reminder carries the capture template');
+    assert.ok(!/search again|再搜/i.test(text), 'the reminder must not invite a second search');
     assert.equal(decision.messages[0].role, 'user');
     // Session format v4 (dsh 0.1.7+) refuses `kind: 'plugin'` on the append path.
     assert.equal(decision.messages[0].source.kind, 'plugin:dsh-llm-wiki', 'the reminder is producer-sourced, not a fake user turn');
@@ -261,14 +306,25 @@ const GOOD = { reusability: 3, stability: 3, novelty: 2, abstraction: 3 };
     const afterReject = await preStep({ agent: { id: 'other' }, turn: 5 }, async () => rejected);
     assert.equal(afterReject, rejected, 'a rejected decision is returned untouched');
 
-    // touching the wiki within the same turn earns silence afterwards
-    // (note the order: pre-step first to establish the turn, then the tool calls)
-    const second = { id: 'second' };
-    await preStep({ agent: second, turn: 3 }, async () => enter);
-    result({ agent: second, name: 'web_search' }, { content: [] });
-    result({ agent: second, name: 'wiki_search' }, { content: [] });
-    decision = await preStep({ agent: second, turn: 3 }, async () => enter);
-    assert.equal(decision.messages.length, 0, 'a turn that touched the wiki earns silence');
+    // The wiki answering the question is what earns silence — not merely touching
+    // it. This is the 0.4 defect the replay counts: a `wiki_search` that found
+    // nothing used to suppress the reminder.
+    const answered = { id: 'answered' };
+    await preStep({ agent: answered, turn: 3 }, async () => enter);
+    assert.equal(await inlineText(tool('wiki_search', { hits: [{ id: 'rio' }], coverage: 'high' })), '');
+    assert.equal(await inlineText(tool('web_fetch', { results: [{ url: 'https://a.test' }] })), '', 'covered knowledge owes nothing');
+    decision = await preStep({ agent: answered, turn: 3 }, async () => enter);
+    assert.equal(decision.messages.length, 0, 'a turn the wiki covered earns silence');
+
+    // A write pays the debt: the same turn that captures is not nagged again.
+    const payer = { id: 'payer' };
+    await preStep({ agent: payer, turn: 4 }, async () => enter);
+    await inlineText(tool('wiki_search', { hits: [], coverage: 'none' }));
+    await inlineText(tool('web_fetch', { results: [{ url: 'https://b.test' }] }));
+    const captureExec = tool('wiki_capture', { captured: [{ kind: 'page', id: 'p' }], live: false });
+    await inlineText(captureExec);
+    decision = await preStep({ agent: payer, turn: 4 }, async () => enter);
+    assert.equal(decision.messages.length, 0, 'paying the debt ends the nagging');
 
     // Observation never disturbs the step: a foreign decision comes back as built.
     const foreign = { kind: 'enter', messages: [], someFutureField: 'passthrough' };
@@ -284,10 +340,57 @@ const GOOD = { reusability: 3, stability: 3, novelty: 2, abstraction: 3 };
   const wiki = await boot({ approval: 'off', nudge: 'off' }, undefined);
   try {
     assert.equal(wiki.handlers.size, 0, 'nudge: off registers no listeners at all, not a short-circuiting one');
-    assert.equal(wiki.registered.size, SEVEN.length, 'the tools are unaffected by the nudge switch');
+    assert.equal(wiki.registered.size, EIGHT.length, 'the tools are unaffected by the nudge switch');
   } finally {
     await rm(wiki.root, { recursive: true, force: true });
   }
 }
 
-console.log('dsh-llm-wiki smoke: OK — review loop, direct writes, link cards, and the next-step nudge all work on the built artifact');
+// ------------------------------------------------ pass 5: one-call capture
+{
+  const wiki = await boot({}, 'allowed-once');
+  try {
+    const captured = await wiki.call('wiki_capture', {
+      subject: 'Tsukatsuki Rio',
+      gist: 'Blue Archive character card: a white hairband, a navy sailor collar, and calm eyes.',
+      url: 'https://kivo.wiki/cards/tsukatsuki-rio',
+      source_title: 'Kivo — Tsukatsuki Rio',
+      tags: ['blue-archive', 'character'],
+    });
+    assert.equal(captured.live, false, 'the default gate stages the capture');
+    assert.equal(captured.visible_to_search, true);
+    assert.equal(captured.pending_total, 2, 'one source card and one page');
+    assert.ok(captured.captured.some((item) => item.kind === 'page'), 'the call files a page, not just a link');
+    assert.ok(JSON.stringify(captured).length <= 260, `the receipt must stay tiny, got ${JSON.stringify(captured).length} bytes`);
+
+    // Same URL and same subject again: the card is reused and the pending
+    // proposal is *extended*, not overwritten (overwriting would drop the first
+    // gist the model gathered).
+    const again = await wiki.call('wiki_capture', {
+      subject: 'Tsukatsuki Rio',
+      gist: 'Second pass over the same card: she wears a long navy coat.',
+      url: 'https://kivo.wiki/cards/tsukatsuki-rio',
+    });
+    assert.equal(again.pending_total, 2, 'an extended proposal is still one page plus one card');
+    assert.match(again.note, /appended to the pending proposal/);
+    assert.equal(again.captured.filter((item) => item.kind === 'source')[0].id, captured.captured.filter((item) => item.kind === 'source')[0].id, 'a known URL is not re-carded');
+
+    const search = await wiki.call('wiki_search', { query: 'Tsukatsuki Rio' });
+    assert.equal(search.coverage, 'staged', 'the capture is visible but not yet knowledge');
+
+    const promoted = await wiki.call('wiki_review', {});
+    assert.equal(promoted.applied >= 1, true, 'approval makes the capture live');
+    const live = await wiki.call('wiki_search', { query: 'Tsukatsuki Rio' });
+    assert.equal(live.coverage, 'high');
+    const page = await wiki.call('wiki_inspect', { id: live.hits[0].id });
+    assert.equal(page.found, true);
+    assert.ok(page.sources.length >= 1, 'the page keeps its provenance');
+    assert.ok(page.page.body.includes('white hairband'), 'the first gist survives the second capture');
+    assert.ok(page.page.body.includes('long navy coat'), 'the second gist is appended to it');
+    assert.ok(page.page.body.includes('https://kivo.wiki/cards/tsukatsuki-rio'), 'the source link survives into the body');
+  } finally {
+    await rm(wiki.root, { recursive: true, force: true });
+  }
+}
+
+console.log('dsh-llm-wiki smoke: OK — review loop, direct writes, link cards, capture debt, and one-call capture all work on the built artifact');

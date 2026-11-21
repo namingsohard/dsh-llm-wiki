@@ -15,6 +15,11 @@ coverage/
 *.log
 .tmp/
 
+# Throwaway investigation scratch (session dumps, one-off probes, replay output,
+# verifier harnesses). Anything worth keeping gets promoted into scripts/,
+# test/ or docs/ — never committed from here.
+scratch/
+
 # Host-compatibility audit scaffolding (fetch/drift/seams/gate/hostcheck scripts
 # may be kept here locally; the artifacts and scratch host trees never belong)
 .compat/
