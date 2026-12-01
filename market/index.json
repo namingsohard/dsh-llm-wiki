@@ -1,0 +1,111 @@
+{
+  "format": 1,
+  "title": {
+    "en": "dsh-llm-wiki",
+    "zh": "dsh-llm-wiki"
+  },
+  "description": {
+    "en": "Agent semantic memory for DeepSeek Harness: a file-based Markdown wiki with knowledge routing, incremental mutation, a self-maintaining link graph, and linting.",
+    "zh": "为 DeepSeek Harness 提供文件型 Markdown wiki 语义记忆：知识路由、增量变更、自维护链接图与 lint。"
+  },
+  "metadata": {
+    "categories": {
+      "knowledge": {
+        "title": {
+          "en": "Knowledge & memory",
+          "zh": "知识与记忆"
+        }
+      }
+    }
+  },
+  "plugins": [
+    {
+      "name": "dsh-llm-wiki",
+      "title": {
+        "en": "dsh-llm-wiki",
+        "zh": "dsh-llm-wiki"
+      },
+      "description": {
+        "en": "Agent semantic memory for DeepSeek Harness: a file-based Markdown wiki with knowledge routing, incremental mutation, a self-maintaining link graph, and linting.",
+        "zh": "为 DeepSeek Harness 提供文件型 Markdown wiki 语义记忆：知识路由、增量变更、自维护链接图与 lint。"
+      },
+      "author": "namingsohard",
+      "repository": {
+        "url": "https://github.com/namingsohard/dsh-llm-wiki"
+      },
+      "metadata": {
+        "category": "knowledge",
+        "keywords": [
+          "deepseek-harness",
+          "dsh-plugin",
+          "semantic-memory",
+          "wiki",
+          "knowledge",
+          "agent"
+        ]
+      },
+      "versions": [
+        {
+          "version": "0.6.1",
+          "publishTimestamp": 1796133655,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/namingsohard/dsh-llm-wiki",
+            "commit": "51ecf89f243ec837ac73146dd09ce099611cc4d1"
+          },
+          "engines": {
+            "dsh": ">=0.2.1-rc.2"
+          }
+        },
+        {
+          "version": "0.6.0",
+          "publishTimestamp": 1796132808,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/namingsohard/dsh-llm-wiki",
+            "commit": "fdcc6d6adda79777ef5c8aa8ce890865b34be189"
+          },
+          "engines": {
+            "dsh": ">=0.2.1-rc.2"
+          }
+        },
+        {
+          "version": "0.5.1",
+          "publishTimestamp": 1796131910,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/namingsohard/dsh-llm-wiki",
+            "commit": "9611414ddce39c74f52704c903b3c9e719ef4924"
+          },
+          "engines": {
+            "dsh": ">=0.2.1-rc.2"
+          }
+        },
+        {
+          "version": "0.5.0",
+          "publishTimestamp": 1795283181,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/namingsohard/dsh-llm-wiki",
+            "commit": "4212f718449b222b60c23991b9fa3530096ffa9c"
+          },
+          "engines": {
+            "dsh": ">=0.2.1-rc.2"
+          }
+        },
+        {
+          "version": "0.4.0",
+          "publishTimestamp": 1792768065,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/namingsohard/dsh-llm-wiki",
+            "commit": "8f858e65c483a584f4445799757c01e4f53cc757"
+          },
+          "engines": {
+            "dsh": ">=0.2.1-rc.2"
+          }
+        }
+      ]
+    }
+  ]
+}

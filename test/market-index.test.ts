@@ -32,6 +32,9 @@ const gitRepository = (() => {
 
 const manifest = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { version: string }
 
+/** Built once: every build walks git history, and the tests below only mutate copies of it. */
+const built: MarketIndexDocument = gitRepository ? buildIndex(ROOT) : { format: 1, title: { en: '' }, plugins: [] }
+
 /** A deep copy of an index document, so a test can break one member. */
 function copy(index: MarketIndexDocument): MarketIndexDocument {
   return JSON.parse(JSON.stringify(index)) as MarketIndexDocument
@@ -62,7 +65,7 @@ describe.skipIf(!gitRepository)('market index', () => {
   it('matches the committed file byte for byte, so a release cannot leave it behind', () => {
     const committed = readCommittedIndex(INDEX_PATH)
     expect(committed).toBeDefined()
-    expect(serializeIndex(buildIndex(ROOT))).toBe(readFileSync(INDEX_PATH, 'utf8'))
+    expect(serializeIndex(built)).toBe(readFileSync(INDEX_PATH, 'utf8'))
   })
 
   it('lists the manifest version newest first and nothing above it', () => {
@@ -98,14 +101,14 @@ describe.skipIf(!gitRepository)('market index', () => {
 
 describe.skipIf(!gitRepository)('market index validation', () => {
   it('rejects a commit that is not lowercase 40-hex', () => {
-    const broken = copy(buildIndex(ROOT))
+    const broken = copy(built)
     const version = only(broken).versions[0]!
     const problems = validateIndex({ ...broken, plugins: [{ ...only(broken), versions: [{ ...version, source: { ...version.source, commit: 'ABC' } }] }] }, { checkCommits: false })
     expect(problems).toEqual([expect.stringContaining('lowercase 40-hex-digit commit SHA')])
   })
 
   it('rejects versions that do not descend', () => {
-    const broken = copy(buildIndex(ROOT))
+    const broken = copy(built)
     const plugin = only(broken)
     const reordered = [...plugin.versions].reverse()
     const problems = validateIndex({ ...broken, plugins: [{ ...plugin, versions: reordered }] }, { checkCommits: false })
@@ -113,7 +116,7 @@ describe.skipIf(!gitRepository)('market index validation', () => {
   })
 
   it('rejects a duplicated version', () => {
-    const broken = copy(buildIndex(ROOT))
+    const broken = copy(built)
     const plugin = only(broken)
     const duplicated = [plugin.versions[0]!, plugin.versions[0]!]
     const problems = validateIndex({ ...broken, plugins: [{ ...plugin, versions: duplicated }] }, { checkCommits: false })
@@ -121,20 +124,20 @@ describe.skipIf(!gitRepository)('market index validation', () => {
   })
 
   it('rejects a title without en', () => {
-    const broken = copy(buildIndex(ROOT))
+    const broken = copy(built)
     const problems = validateIndex({ ...broken, title: { zh: '知识库' } }, { checkCommits: false })
     expect(problems).toEqual([expect.stringContaining('must contain en')])
   })
 
   it('rejects an undeclared category', () => {
-    const broken = copy(buildIndex(ROOT))
+    const broken = copy(built)
     const plugin = only(broken)
     const problems = validateIndex({ ...broken, plugins: [{ ...plugin, metadata: { ...plugin.metadata, category: 'nope' } }] }, { checkCommits: false })
     expect(problems).toEqual([expect.stringContaining('references undeclared id "nope"')])
   })
 
   it('rejects a source that is not Git, and an engines range that is not SemVer', () => {
-    const broken = copy(buildIndex(ROOT))
+    const broken = copy(built)
     const plugin = only(broken)
     const version = plugin.versions[0]!
     const problems = validateIndex({
@@ -151,7 +154,7 @@ describe.skipIf(!gitRepository)('market index validation', () => {
   })
 
   it('rejects a commit the repository does not contain', () => {
-    const broken = copy(buildIndex(ROOT))
+    const broken = copy(built)
     const plugin = only(broken)
     const version = plugin.versions[0]!
     const problems = validateIndex({
