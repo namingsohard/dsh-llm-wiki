@@ -6,6 +6,9 @@ import { apply, name as pluginName, inject } from '../src/index.js';
 import { createPromptSource, observeWiki, type WikiPromptStats } from '../src/prompt.js';
 import { StagingQueue } from '../src/storage/staging.js';
 import { WikiStore } from '../src/storage/markdown-store.js';
+import { Mutator } from '../src/mutation/mutator.js';
+import { resolveConfig } from '../src/config.js';
+import { registerWikiTools, type WikiToolsHandle } from '../src/tools/wiki-tools.js';
 
 interface RecordedTool {
   name: string;
@@ -663,5 +666,105 @@ describe('prompt playbooks', () => {
     // Both latches: a shrinking wiki or an emptied queue must not re-render.
     observeWiki(stats, 1, 0);
     expect(prompt.stateProvider()).toBe(busy);
+  });
+});
+
+/**
+ * The sidebar's review path.
+ *
+ * A full-access session auto-rejects approval requests, so the write gate's only
+ * reachable answerer is the person looking at the pane. `handle.review` is that
+ * answerer: no seam, but the *same* promotion code `wiki_review` runs — pages,
+ * edges and the queue settle exactly as they would after an approved review.
+ */
+describe('pane review path', () => {
+  interface Pane {
+    root: string;
+    store: WikiStore;
+    staging: StagingQueue;
+    handle: WikiToolsHandle;
+  }
+
+  const open = async (): Promise<Pane> => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-wiki-pane-'));
+    const config = resolveConfig({ wikiRoot: root, approval: 'staging' });
+    const store = new WikiStore(root);
+    await store.ensureInit();
+    const handle = registerWikiTools(
+      { tools: { register: () => undefined }, logger: { warn: () => undefined, info: () => undefined } } as never,
+      store,
+      new Mutator(store, config),
+      config,
+    );
+    return { root, store, staging: new StagingQueue(root), handle };
+  };
+
+  const stagePage = async (pane: Pane, op: Record<string, unknown>): Promise<string> => {
+    const entry = await pane.staging.put({ kind: 'concept', type: 'mutation', payload: op, pitch: 'pane fixture' });
+    return entry.id;
+  };
+
+  it('promotes a selection the way wiki_review does — page, edge, queue and stats', async () => {
+    const pane = await open();
+    try {
+      const alphaId = await stagePage(pane, { op: 'create', id: 'pane-alpha', title: 'Pane Alpha', body: 'alpha body', admission: GOOD_ADMISSION });
+      const first = await pane.handle.review([alphaId], 'promote');
+      expect(first.applied).toBe(1);
+      expect(first.rejected).toBe(0);
+      expect(first.results[0]!.status).toBe('applied');
+      expect(first.pending_total).toBe(0);
+      expect(await pane.store.read('pane-alpha')).toBeDefined();
+
+      // A second batch, promoted the same way, may link to what the first created:
+      // this is the "建边入图" part — the edge is written by the mutator, not by us.
+      const betaId = await stagePage(pane, {
+        op: 'create',
+        id: 'pane-beta',
+        title: 'Pane Beta',
+        body: 'beta body',
+        links: ['pane-alpha | references'],
+        admission: GOOD_ADMISSION,
+      });
+      const second = await pane.handle.review([betaId], 'promote');
+      expect(second.applied).toBe(1);
+      const beta = await pane.store.read('pane-beta');
+      expect(beta?.links).toEqual([{ target: 'pane-alpha', relation: 'references' }]);
+      // Nothing pending afterwards, and the resident counter followed.
+      expect(pane.handle.stats.pending).toBe(0);
+      expect((await pane.staging.list()).entries).toHaveLength(0);
+    } finally {
+      await rm(pane.root, { recursive: true, force: true });
+    }
+  });
+
+  it('discards a selection without writing anything, and reports unknown ids', async () => {
+    const pane = await open();
+    try {
+      const keptId = await stagePage(pane, { op: 'create', id: 'pane-kept', title: 'Kept', body: 'body', admission: GOOD_ADMISSION });
+      const goneId = await stagePage(pane, { op: 'create', id: 'pane-gone', title: 'Gone', body: 'body', admission: GOOD_ADMISSION });
+      const dropped = await pane.handle.review([goneId, 'pg-doesnotexist'], 'discard');
+      expect(dropped.discarded).toBe(1);
+      expect(dropped.unknown_ids).toEqual(['pg-doesnotexist']);
+      expect(dropped.pending_total).toBe(1);
+      expect(await pane.store.read('pane-gone')).toBeUndefined();
+      expect((await pane.staging.list()).entries.map((entry) => entry.id)).toEqual([keptId]);
+    } finally {
+      await rm(pane.root, { recursive: true, force: true });
+    }
+  });
+
+  it('applies every pending proposal when the caller names none', async () => {
+    const pane = await open();
+    try {
+      await stagePage(pane, { op: 'create', id: 'pane-one', title: 'One', body: 'body', admission: GOOD_ADMISSION });
+      await stagePage(pane, { op: 'create', id: 'pane-two', title: 'Two', body: 'body', admission: GOOD_ADMISSION });
+      const all = await pane.handle.review(undefined, 'promote');
+      expect(all.applied).toBe(2);
+      expect(all.pending_total).toBe(0);
+      expect(await pane.store.read('pane-one')).toBeDefined();
+      expect(await pane.store.read('pane-two')).toBeDefined();
+    } finally {
+      await rm(pane.root, { recursive: true, force: true });
+    }
   });
 });

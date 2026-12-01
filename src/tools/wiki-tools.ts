@@ -217,12 +217,46 @@ const MUTATION_NOTE =
   'wiki.approval="staging" nothing is written until the user approves it through wiki_review. ' +
   'Each op reports applied/noop/rejected/error independently.';
 
-/** What `registerWikiTools` hands back to the plugin entry. */
+/** One proposal's fate, as both `wiki_review` and the browser pane report it. */
+export interface ReviewRow {
+  id: string;
+  status: string;
+  detail: string;
+}
+
+/** The outcome of applying or dropping a set of staged proposals. */
+export interface ReviewOutcome {
+  action: 'promote' | 'discard';
+  /** Proposals this call wrote into the live wiki. */
+  applied: number;
+  /** Proposals that were tried and refused (each reason is in `results`). */
+  rejected: number;
+  /** Proposals removed from staging/ without being written. */
+  discarded: number;
+  /** Ids the caller named that are not pending. */
+  unknown_ids: string[];
+  /** What is left in staging/ afterwards. */
+  pending_total: number;
+  results: ReviewRow[];
+}
+
+/**
+ * The human's side of the write gate, reachable without a model.
+ *
+ * This is the same code `wiki_review` runs after its approval step, exposed as a
+ * plain function so the sidebar list can apply proposals: an authenticated click
+ * in the pane *is* the approval the queue was waiting for, so no seam is asked.
+ * Nothing is bypassed — sources are written first, mutations go through the same
+ * `Mutator` (graph edges, backlinks and the journal included), and the queue
+ * entry is dropped only after its proposal settled.
+ */
 export interface WikiToolsHandle {
   /** The live snapshot the prompt section reads. */
   stats: WikiPromptStats;
   /** Recompute page/pending counts after startup initialization or out-of-band edits. */
   refresh(): Promise<void>;
+  /** Apply (`promote`) or drop (`discard`) staged proposals named by id, or all of them. */
+  review(ids: string[] | undefined, action: 'promote' | 'discard'): Promise<ReviewOutcome>;
 }
 
 /**
@@ -364,6 +398,47 @@ export function registerWikiTools(
       return { id, staged_as: '', staged: false, deduplicated: false, bytes: Buffer.byteLength(body, 'utf8'), note: `source recorded as a link card; reference "${id}" in wiki_mutate sources to ground wiki pages in this evidence` };
     });
   }
+  /**
+   * Write staged proposals into the live wiki. **The** promotion path: `wiki_review`
+   * and the sidebar review list both come through here, so a click in the pane
+   * produces exactly what an approved review produces — source cards first, then
+   * mutations through the same `Mutator` (edges, backlinks, journal, lint hooks).
+   * The queue entries are dropped by the caller, once, after this settles.
+   */
+  async function applyProposals(selected: StagedEntry[]): Promise<{ results: ReviewRow[]; applied: number; rejected: number }> {
+    const results: ReviewRow[] = [];
+    let applied = 0;
+    let rejected = 0;
+    // Sources first: a promoted page may ground itself in a source promoted in the same review.
+    for (const entry of selected.filter((item) => item.type === 'source')) {
+      const payload = entry.payload as { title: string; obtained: string; url?: string };
+      try {
+        const saved = await saveSource(sourceId(payload.url, payload.title, parseObtained(payload.obtained)), payload);
+        results.push({ id: entry.id, status: saved.deduplicated ? 'noop' : 'applied', detail: saved.note });
+        applied++;
+      } catch (error) {
+        results.push({ id: entry.id, status: 'error', detail: error instanceof Error ? error.message : String(error) });
+        rejected++;
+      }
+    }
+    for (const entry of selected.filter((item) => item.type === 'mutation')) {
+      const op = entry.payload as MutationOp;
+      const outcomeOfOne = await mutator.apply([op]);
+      const row = outcomeOfOne.results[0];
+      results.push({ id: entry.id, status: row?.status ?? 'error', detail: `${row?.detail ?? 'no result'}${row?.status === 'applied' ? ` · ${describeGraph(outcomeOfOne.graph)}` : ''}` });
+      if (row !== undefined && row.status === 'applied') applied++;
+      else rejected++;
+    }
+    return { results, applied, rejected };
+  }
+
+  /** Drop the given queue entries and journal one audit line for the batch. */
+  async function settleReview(selected: StagedEntry[], applied: number, rejected: number): Promise<void> {
+    await staging.drop(selected.map((entry) => entry.id));
+    await store.appendLog([{ ts: new Date().toISOString(), op: 'review', pages: selected.map((entry) => entry.id), result: `${applied} applied / ${rejected} not applied` }]);
+    await refreshCounts(store, staging, stats, ctx.logger);
+  }
+
   ctx.tools.register(
     defineTool({
       name: 'wiki_search',
@@ -1352,32 +1427,8 @@ export function registerWikiTools(
           return { ...inventory, note: `${approvalNote(outcome)} (proposals stay in staging/ and can be reviewed again later)` };
         }
 
-        const results: { id: string; status: string; detail: string }[] = [];
-        let applied = 0;
-        let rejected = 0;
-        // Sources first: a promoted page may ground itself in a source promoted in the same review.
-        for (const entry of selected.filter((item) => item.type === 'source')) {
-          const payload = entry.payload as { title: string; obtained: string; url?: string };
-          try {
-            const saved = await saveSource(sourceId(payload.url, payload.title, parseObtained(payload.obtained)), payload);
-            results.push({ id: entry.id, status: saved.deduplicated ? 'noop' : 'applied', detail: saved.note });
-            applied++;
-          } catch (error) {
-            results.push({ id: entry.id, status: 'error', detail: error instanceof Error ? error.message : String(error) });
-            rejected++;
-          }
-        }
-        for (const entry of selected.filter((item) => item.type === 'mutation')) {
-          const op = entry.payload as MutationOp;
-          const outcomeOfOne = await mutator.apply([op]);
-          const row = outcomeOfOne.results[0];
-          results.push({ id: entry.id, status: row?.status ?? 'error', detail: `${row?.detail ?? 'no result'}${row?.status === 'applied' ? ` · ${describeGraph(outcomeOfOne.graph)}` : ''}` });
-          if (row !== undefined && row.status === 'applied') applied++;
-          else rejected++;
-        }
-        await staging.drop(selected.map((entry) => entry.id));
-        await store.appendLog([{ ts: new Date().toISOString(), op: 'review', pages: selected.map((entry) => entry.id), result: `${applied} applied / ${rejected} not applied` }]);
-        await refreshCounts(store, staging, stats, ctx.logger);
+        const { results, applied, rejected } = await applyProposals(selected);
+        await settleReview(selected, applied, rejected);
         return {
           ...inventory,
           results,
@@ -1449,6 +1500,31 @@ export function registerWikiTools(
     stats,
     /** Recompute page/pending counts after startup initialization or out-of-band edits. */
     refresh: () => refreshCounts(store, staging, stats, ctx.logger),
+    /**
+     * The pane's review path: no approval seam, because the authenticated click
+     * that got here already is the user's answer. `ids: undefined` means "all of
+     * it", which is what the pane's select-all resolves to anyway — resolving a
+     * list here too keeps a stale id from failing the whole batch.
+     */
+    async review(ids, action) {
+      await store.ensureInit();
+      const { entries: all } = await staging.list();
+      const selected = ids === undefined ? all : all.filter((entry) => ids.includes(entry.id));
+      const unknown_ids = ids === undefined ? [] : ids.filter((id) => !all.some((entry) => entry.id === id));
+      if (action === 'discard') {
+        if (selected.length > 0) {
+          await staging.drop(selected.map((entry) => entry.id));
+          await refreshCounts(store, staging, stats, ctx.logger);
+        }
+        return { action, applied: 0, rejected: 0, discarded: selected.length, unknown_ids, pending_total: stats.pending, results: [] };
+      }
+      if (selected.length === 0) {
+        return { action, applied: 0, rejected: 0, discarded: 0, unknown_ids, pending_total: all.length, results: [] };
+      }
+      const { results, applied, rejected } = await applyProposals(selected);
+      await settleReview(selected, applied, rejected);
+      return { action, applied, rejected, discarded: 0, unknown_ids, pending_total: stats.pending, results };
+    },
   };
 }
 

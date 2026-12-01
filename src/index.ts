@@ -71,8 +71,11 @@ export function apply(ctx: Context, config?: Partial<WikiConfig>): void {
   const tools = registerWikiTools(ctx, store, mutator, resolved, prompt.stats, { journal });
 
   // The human-facing side: read-only routes feeding the sidebar wiki browser
-  // (client/wiki-client.js). No-op on hosts without a web surface.
-  registerWikiHttp(ctx, store, new StagingQueue(store.root), resolved);
+  // (client/wiki-client.js), plus the one write route that lets the pane answer
+  // the write gate itself. It reuses the tools' promotion path, so a click in the
+  // sidebar produces exactly what an approved `wiki_review` produces. No-op on
+  // hosts without a web surface.
+  registerWikiHttp(ctx, store, new StagingQueue(store.root), resolved, tools);
 
   ctx.systemPrompt.section({
     name: 'tool:wiki',

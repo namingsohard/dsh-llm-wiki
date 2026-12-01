@@ -14,14 +14,14 @@ Search → Understand → Abstract → Store → Reuse → Update
 
 - **两层结构。** *源层*只存出处卡片（标题 + 链接 + 读取时间，**不存正文**）；*Wiki 层*存放蒸馏后的概念与实体，默认位于 `~/.dsh/wiki/`。
 - **8 个工具 + 一段精简系统提示词。** `wiki_search`、`wiki_inspect`、`wiki_capture`、`wiki_source_save`、`wiki_mutate`、`wiki_review`、`wiki_lint`、`wiki_guide`。
-- **写入闸门。** 默认 `approval: staging`：每条提案带着渲染好的摘要落到 `<wiki>/staging/`，`wiki_review` 端到你面前，批准之前什么都不生效；一旦驳回，这一批提案当场丢弃，队列不会悄悄越积越多。
+- **写入闸门。** 默认 `approval: staging`：每条提案带着渲染好的摘要落到 `<wiki>/staging/`，`wiki_review` 端到你面前，批准之前什么都不生效；没人回答时提案原样留着，只有显式丢弃才会删——另外，侧栏面板自己就能回答这道闸门（勾选 + 「入库 N 条」），专治审批弹窗根本到不了你的会话。在侧栏入库走的是 `wiki_review` 同一条写入路径：建页、建边、来源卡一样不少。
 - **准入控制（Admission Controller）。** 每次 `create` 必须对 `reusability / stability / novelty / abstraction` 四维打分，临时性事实在提案阶段就被拒绝——Wiki 不会退化成流水账。`wiki_capture` 不再要求模型给自己打分：它从手上的证据推导这四项（`captureAdmission: implicit`），但准入控制照旧对结果生效。
 - **增量变更。** `create / update / merge / link / deprecate` 最小改动；merge 留下重定向桩页；永不删除。
 - **自治维护的链接图。** 页面是节点，frontmatter 里的 `links:` 就是边——边永远即时派生、不单独存储。每次写入都会回报它对 Wiki 形态的影响：这批改动造成的悬空边、全库计数（边数 / 悬空 / 孤儿 / 孤立）、只针对这批页面的同款 lint，以及为这些页面**提名**的候选链接。插件只提名，边由你写。
 - **Knowledge Router。** 确定性的覆盖度判定（`none / low / partial / high`，另有两个附注值 `staged` 与 `evidence`），每条命中附匹配证据：覆盖到就复用 wiki，没覆盖到就去联网——而答案是「有待审提案」或「日志里早就有这条材料」时，动作分别是**去批准**和**去写出来**。
 - **捕获债务 + 一条知道要什么的提醒。** 一轮里从 wiki 之外拿到了材料、wiki 又没覆盖到、而且什么都没写回去——这样的轮次会在**造成它的那次工具结果**上收到一句短提示，并在组织回答之前再收到一条完整提醒。轮次从不被延长，两条提醒都只点名一个调用：`wiki_capture`。连续两次被无视后，本会话内插件闭嘴。
 - **获取日志（acquisition journal）。** Agent 真正读过的每个链接都会留一张回执（URL、标题、≤200 字符的摘录，保留 90 天），哪怕它什么都没写下来——于是下一次会话知道这个题目被查过，能把 `coverage: evidence` 变成一页，而不是重爬一遍。
-- **侧栏浏览器。** 宿主带 Web 界面时，右侧 Sidebar 出现只读的「Wiki 记忆库」tab（目录树、Markdown 阅读、待审提案）。
+- **侧栏浏览器。** 宿主带 Web 界面时，右侧 Sidebar 出现「Wiki 记忆库」tab（目录树、Markdown 阅读、带勾选框的待审提案——可批量入库或丢弃，以及每页的链接图）。
 - **近乎零运行时依赖**（只有设置 schema 用的 schemastery）；检索是支持中日韩分词的关键词搜索，可替换为 BM25/Embedding 而不动工具契约。
 
 ## 安装
@@ -121,7 +121,7 @@ wiki:
 
 **一次调用。** `wiki_capture({ subject, gist, url })` 是默认的沉淀方式：题目变成页面标题与 id，gist 变成 `## Summary`，URL 变成一张去重后的出处卡片并写进 `## Sources`。其余全部确定性补齐——正文模板、`sources:` 边、四维准入评分（`captureAdmission: implicit` 从证据推导）、页面 id——写入路径里没有任何模型调用。传 `page_id`（或题目已有对应页面）时，gist 作为一条 bullet **追加**到正文末尾，而不是替换正文。回执就一行：抓到了什么、还有多少待审、是不是已经上线、`wiki_search` 能不能看见。需要整篇正文、merge、连边、deprecate 或显式评分时，仍然用 `wiki_mutate`。
 
-**审批闭环。** 默认 `approval: staging` 下，捕获带着渲染好的摘要落到 `<wiki>/staging/`，你 `wiki_review` 批准之前什么都不生效。这段时间里 `wiki_search` 会答 `coverage: staged`（并带上 `pending_total` 与 `pending_note`），而不是 `none`——于是 Agent 的下一步是「请用户批准」，不是「再爬一次网页」。批准之后，同一个查询答 `high`；驳回则这一批提案当场丢弃。
+**审批闭环。** 默认 `approval: staging` 下，捕获带着渲染好的摘要落到 `<wiki>/staging/`，你 `wiki_review` 批准之前什么都不生效。这段时间里 `wiki_search` 会答 `coverage: staged`（并带上 `pending_total` 与 `pending_note`），而不是 `none`——于是 Agent 的下一步是「请用户批准」，不是「再爬一次网页」。批准之后，同一个查询答 `high`。没人回答的审批不再丢东西：`rejected` 与 `cancelled` 都不会删除提案，只有显式 `action: "discard"` 才清空队列。审批弹窗根本到不了你手上时（全权限会话会自动驳回），直接在侧栏面板回答这道闸门：勾上要的提案，按「入库 N 条」——这一下点击就是审批，跑的是 `wiki_review` 用的同一段提升代码。
 
 **什么样的轮次才算欠债。** 同时满足三条：wiki 没覆盖到题目（任何不是 `high` 的判定，或者压根没搜）、至少跑过一次外部取材工具（`web_search`、`web_fetch`、MCP 浏览器类工具、任何渲染成 `web` 卡片的工具）、并且什么都没写回去。**读永远不还债**——一次返回 `coverage: none` 的 `wiki_search` 是「债正在产生」的证据，而不是「债已结清」的证据。插件随后投递：贴在造成它的那次工具结果上的一句短提示（≤160 字符），以及回答之前折进下一步的一条完整提醒（≤320 字符）；每个轮次、每个「父 + 子代理」家族各一次。连续 `refusalLatch` 次提醒被无视后，本会话余下时间保持安静。
 
@@ -160,13 +160,13 @@ src/
 ├── graph/                    派生链接图 + 邻居提名
 ├── capture/                  捕获债务、获取日志、回放内核
 ├── mutation/                 准入控制、审核摘要、五种变更操作
-├── browser/                  供侧栏浏览器使用的只读 /wiki/* 路由
+├── browser/                  供侧栏浏览器使用的 /wiki/* 路由（三条读取 + 一条审批写入）
 ├── validator/                lint：重复 / 断链 / 过期 / 孤儿
 ├── hooks/                    捕获债务提醒（post-execute + pre-step）
 └── tools/                    8 个模型可见工具
 client/wiki-client.js         手写浏览器 bundle（侧栏 Wiki tab）
 prompts/                      路由 / 抽取 / 变更 / 校验 playbook
-test/                         vitest 测试（310 个，含宿主兼容性契约测试）
+test/                         vitest 测试（322 个，含宿主兼容性契约测试）
 ```
 
 更深的设计论证（源层为何只存链接、常驻提示词为何字节稳定、提醒为何走工具结果与 pre-step 而不是轮次边界）见 `DSH-Wiki_Project_Blueprint.md` 与 `prompts/` 下的 playbooks。逐版本变更见 [`CHANGELOG.md`](CHANGELOG.md)；[`docs/release-0.5.0.md`](docs/release-0.5.0.md) 是本次捕获闭环版本的长文说明，其证据归档在 [`docs/audit-0.4/`](docs/audit-0.4/README.md)。
@@ -177,7 +177,7 @@ test/                         vitest 测试（310 个，含宿主兼容性契约
 pnpm install
 pnpm build        # tsc -> lib/（已提交，DSH 直接加载）
 pnpm typecheck
-pnpm test         # vitest，310 个测试
+pnpm test         # vitest，322 个测试
 pnpm smoke        # 对构建产物跑端到端
 pnpm replay       # 用真实会话语料离线回放捕获债务判定
 pnpm prompt:size  # 常驻提示词的体积守卫

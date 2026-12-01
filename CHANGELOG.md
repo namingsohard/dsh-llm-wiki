@@ -2,8 +2,41 @@
 
 All notable user-visible changes to `dsh-llm-wiki`. The format is a short
 summary per release: what changed, and what a user has to do about it. Design
-notes and evidence live in `docs/` (see `docs/release-0.5.0.md` for this
+notes and evidence live in `docs/` (see `docs/release-0.6.0.md` for the latest
 release). Releases before 0.5.0 were not recorded in this file.
+
+## 0.6.0
+
+The release that unblocks a queue nobody could answer: with approval prompts
+disabled (a full-access session auto-rejects them) the write gate had no reachable
+answerer at all, so 0.5.1 could only *keep* the proposals. Now the person looking
+at the pane can answer it.
+
+### Added
+
+- **Promote staged proposals from the sidebar.** The right-sidebar Wiki pane's
+  待审写入 list now has a checkbox per proposal, a select-all, **入库 N 条**
+  ("promote") and **丢弃 N 条** ("discard", which arms on the first click because
+  it has no undo). Promotion is not a shortcut: the pane calls the same code
+  `wiki_review` runs after its approval step, so pages, graph edges, backlinks,
+  journal lines and source cards come out identical — the click is the approval,
+  and the agent-side gate keeps existing so a *model* still cannot write
+  unnoticed. The new `POST /wiki/review` route answers with the per-proposal
+  result (and what is left in the queue), and the pane refetches the tree, so the
+  freshly written pages and edges appear in the same list and graph.
+- The discarded alternative — flipping `wiki.approval` to `"off"` (0.5.1) — still
+  works, but it promotes *everything*, including proposals nobody has read yet.
+
+### Notes
+
+- The write route is POST-only, requires `content-type: application/json` (a
+  cross-origin form cannot set it; a cross-origin scripted POST would need a
+  preflight this host never grants), caps the body at 32 KiB and the selection at
+  200 ids, and validates every id against the page-slug grammar before anything
+  touches the filesystem.
+- A host that composes no tools still registers the route and answers `501`; it
+  never pretends to have written anything.
+- No config change is needed to upgrade; `engines.dsh` is unchanged.
 
 ## 0.5.1
 

@@ -14,14 +14,14 @@ The design follows Andrej Karpathy's ["LLM Wiki"](https://gist.github.com/karpat
 
 - **Two layers.** A *Source Layer* of provenance cards (title + URL + date, never the page text) and a *Wiki Layer* of distilled concepts and entities under `~/.dsh/wiki/`.
 - **Eight tools + a compact prompt section.** `wiki_search`, `wiki_inspect`, `wiki_capture`, `wiki_source_save`, `wiki_mutate`, `wiki_review`, `wiki_lint`, `wiki_guide`.
-- **Write gate.** Default `approval: staging`: proposals land in `<wiki>/staging/` with a rendered pitch; `wiki_review` puts them in front of you, and nothing is live until you approve. Declining a review discards the proposals it covered — the queue does not quietly accumulate.
+- **Write gate.** Default `approval: staging`: proposals land in `<wiki>/staging/` with a rendered pitch; `wiki_review` puts them in front of you, and nothing is live until you approve. An unanswered review keeps the proposals — only an explicit discard removes them — and the sidebar pane can answer the gate itself (checkboxes + **Promote N**), for sessions where approval prompts never reach you. Promoting there writes through the same path `wiki_review` uses: pages, graph edges and source cards included.
 - **Admission Controller.** Every `create` must score `reusability / stability / novelty / abstraction`; transient facts are refused at proposal time, so the wiki never becomes a log dump. `wiki_capture` derives those scores from the evidence it was handed (`captureAdmission: implicit`) instead of asking the model to grade its own material; the controller still runs on the result.
 - **Incremental mutation.** `create / update / merge / link / deprecate` with minimal diffs; merges leave redirect stubs; nothing is deleted.
 - **Self-maintaining link graph.** Pages are nodes, frontmatter `links:` are edges — derived, never stored. Every write answers with what it did to the shape of the wiki: dangling edges on the pages it touched, corpus counts (edges / dangling / orphans / isolated), the same lint checks scoped to those pages, and candidate links nominated for them. The plugin nominates; only you write an edge.
 - **Knowledge Router.** Deterministic coverage verdicts (`none / low / partial / high`, plus the two annotations `staged` and `evidence`) with per-hit match evidence: reuse the wiki when it is covered, go to the web when it is not — and *approve* or *write up* when the answer is a pending proposal or an acquisition the journal already recorded.
 - **Capture debt and a nudge that knows what it wants.** A turn that learned something outside the wiki while the wiki did not cover it, and wrote nothing back, gets one short hint attached to the very tool result that caused it plus one reminder folded into the step where the answer is composed. The turn is never extended, and both name one call: `wiki_capture`. After two ignored reminders the plugin stays quiet for the rest of the session.
 - **Acquisition journal.** Every link the agent actually read is recorded as a receipt (URL, title, ≤200-character snippet, 90 days) even when nothing is written up — so the next session knows the subject was researched, and can turn `coverage: evidence` into a page instead of re-crawling.
-- **Sidebar browser.** On hosts with a web surface, a read-only "Wiki memory" tab on the right Sidebar (tree, page reader, staged proposals).
+- **Sidebar browser.** On hosts with a web surface: a "Wiki memory" tab on the right Sidebar (tree, page reader, staged proposals with per-row checkboxes for promote/discard, and each page's link graph).
 - **Zero runtime dependencies** beyond the settings schema; retrieval is CJK-aware keyword search, swappable for BM25/embeddings without touching tool contracts.
 
 ## Installation
@@ -121,7 +121,7 @@ Writing to the wiki is where agents stop paying attention, so 0.5 makes it one c
 
 **The one-call path.** `wiki_capture({ subject, gist, url })` is the default way to persist something: the subject becomes the page title and id, the gist becomes `## Summary`, and the URL becomes a deduplicated source card cited in `## Sources`. Everything else — the body template, the `sources:` edge, the admission scores (`captureAdmission: implicit` derives them from the evidence), the page id — is filled in deterministically, with no model call on the write path. Pass `page_id` (or a subject that already has a page) and the gist is *appended* as one bullet instead of replacing the body. The receipt is one compact line: what was captured, how many proposals are waiting, whether it is live, and whether `wiki_search` can already see it. `wiki_mutate` remains the fine-grained tool for full bodies, merges, links, deprecation and explicit scores.
 
-**The approval loop.** With the default `approval: staging`, a capture lands in `<wiki>/staging/` with a rendered pitch; nothing is live until you approve it with `wiki_review`. Until then, `wiki_search` answers `coverage: staged` (with `pending_total` and a `pending_note`) rather than `none`, so the agent's next move is "ask the user to approve this", not "crawl the web again". Approve, and the same query answers `high`. Decline, and the proposals it covered are discarded.
+**The approval loop.** With the default `approval: staging`, a capture lands in `<wiki>/staging/` with a rendered pitch; nothing is live until you approve it with `wiki_review`. Until then, `wiki_search` answers `coverage: staged` (with `pending_total` and a `pending_note`) rather than `none`, so the agent's next move is "ask the user to approve this", not "crawl the web again". Approve, and the same query answers `high`. A review that never gets answered keeps its proposals: `rejected` and `cancelled` no longer delete anything, so only an explicit `action: "discard"` empties the queue. When approval prompts cannot reach you at all (a full-access session auto-rejects them), answer the gate from the sidebar pane instead: tick the proposals you want and press **Promote N** — that click is the approval, and it runs the same promotion code `wiki_review` runs.
 
 **The debt it takes to get there.** A turn owes the wiki a capture when the wiki did not cover the subject (any verdict other than `high`, or no search at all), at least one external material tool ran (`web_search`, `web_fetch`, MCP browser tools, anything that renders a `web` card), and nothing was written back. Reads never pay that debt — a `wiki_search` returning `coverage: none` is evidence the debt is being created, not that it was settled. The plugin then delivers at most one hint on the tool result that caused it (≤160 characters) and one reminder before the answer (≤320 characters), once per turn per parent-and-subagent family, and stays silent for the rest of the session after `refusalLatch` ignored reminders.
 
@@ -160,13 +160,13 @@ src/
 ├── graph/                    derived link graph + neighbour nomination
 ├── capture/                  capture debt, acquisition journal, replay core
 ├── mutation/                 admission, review pitches, the five ops
-├── browser/                  read-only /wiki/* routes for the sidebar browser
+├── browser/                  /wiki/* routes for the sidebar browser (three reads + the review write)
 ├── validator/                lint: duplicates, broken links, stale, orphans
 ├── hooks/                    capture-debt nudge (post-execute + pre-step)
 └── tools/                    the eight model-facing tools
 client/wiki-client.js         hand-written browser bundle (sidebar Wiki tab)
 prompts/                      router / extraction / mutation / validation playbooks
-test/                         vitest suites (310 tests, incl. the host-compatibility contract)
+test/                         vitest suites (322 tests, incl. the host-compatibility contract)
 ```
 
 Deep design notes (why link-only sources, why the resident prompt is byte-stable, why the nudge rides the tool result and the pre-step rather than the turn boundary) live in `DSH-Wiki_Project_Blueprint.md` and the playbooks under `prompts/`. Per-release notes are in [`CHANGELOG.md`](CHANGELOG.md); [`docs/release-0.5.0.md`](docs/release-0.5.0.md) is the long form of the capture-loop release, with the evidence behind it archived in [`docs/audit-0.4/`](docs/audit-0.4/README.md).
@@ -177,7 +177,7 @@ Deep design notes (why link-only sources, why the resident prompt is byte-stable
 pnpm install
 pnpm build        # tsc -> lib/ (committed; DSH loads it directly)
 pnpm typecheck
-pnpm test         # vitest, 310 tests
+pnpm test         # vitest, 322 tests
 pnpm smoke        # end-to-end passes against the built artifact
 pnpm replay       # replay recorded sessions through the capture-debt tracker
 pnpm prompt:size  # guard the resident-prompt byte budget

@@ -25,6 +25,7 @@ async function call(
   url: string,
   method = 'GET',
   peer?: unknown,
+  init?: { headers?: Record<string, string>; body?: string },
 ): Promise<{ status: number; body: any }> {
   const chunks: string[] = [];
   const res: WikiHttpResponse = {
@@ -36,7 +37,7 @@ async function call(
       this.writableEnded = true;
     },
   };
-  await handler({ method, url }, res, peer);
+  await handler({ method, url, headers: init?.headers, body: init?.body }, res, peer);
   const text = chunks.join('');
   let body: unknown;
   try {
@@ -252,7 +253,7 @@ describe('wiki-http registration race', () => {
 
     host.serve('webServer', host.webServer);
     await vi.advanceTimersByTimeAsync(600);
-    expect(host.routes.map((r) => r.path).sort()).toEqual(['/wiki/page', '/wiki/staged', '/wiki/tree']);
+    expect(host.routes.map((r) => r.path).sort()).toEqual(['/wiki/page', '/wiki/review', '/wiki/staged', '/wiki/tree']);
 
     // Fence not yet provided: every route fails closed with 503.
     const tree = routeOf(host, '/wiki/tree');
@@ -291,7 +292,7 @@ describe('wiki-http registration race', () => {
     const live = fakeHost();
     live.serve('webServer', live.webServer);
     registerWikiHttp(live.ctx, new WikiStore(root), new StagingQueue(root), resolveConfig());
-    expect(live.routes).toHaveLength(3);
+    expect(live.routes).toHaveLength(4);
     live.dispose();
     expect(live.routes).toHaveLength(0);
   });
@@ -393,5 +394,101 @@ describe('wiki-http graph surface', () => {
 
     const card = await call(handlers.page, '/wiki/page?kind=source&id=src-20260301-aaaa1111');
     expect(card.body.page.graph.referenced_by).toEqual(['lod']);
+  });
+});
+
+/**
+ * `POST /wiki/review` — the pane answering the write gate.
+ *
+ * A full-access session auto-rejects approval requests, so the person in the pane
+ * is the only answerer the queue can reach. The route never reimplements
+ * promotion; it forwards a validated selection to the tools' review path (see the
+ * `pane review path` suite in tools.test.ts for the writes themselves). What is
+ * asserted here is the HTTP contract: who may call it, what it refuses, and that
+ * what it forwards is exactly what the user picked.
+ */
+describe('wiki-http POST /wiki/review', () => {
+  const JSON_HEADERS = { 'content-type': 'application/json' };
+
+  function fakeController() {
+    const seen: { ids: string[] | undefined; action: string }[] = [];
+    const review = vi.fn(async (ids: string[] | undefined, action: 'promote' | 'discard') => {
+      seen.push({ ids, action });
+      return { applied: 1, rejected: 0, discarded: action === 'discard' ? 1 : 0, unknown_ids: [], pending_total: 0, results: [{ id: 'pg-1', status: 'applied', detail: 'write-page: one page' }] };
+    });
+    return { review, seen };
+  }
+
+  it('forwards the picked ids to the tools review path and reports the outcome', async () => {
+    const controller = fakeController();
+    const handlers = createWikiHttpHandlers(new WikiStore(root), new StagingQueue(root), resolveConfig(), controller);
+
+    const answered = await call(handlers.review, '/wiki/review', 'POST', undefined, {
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ ids: ['pg-08c3fa89', 'src-6c97424e'] }),
+    });
+    expect(answered.status).toBe(200);
+    expect(answered.body).toMatchObject({ ok: true, action: 'promote', applied: 1, pending_total: 0 });
+    expect(controller.seen).toEqual([{ ids: ['pg-08c3fa89', 'src-6c97424e'], action: 'promote' }]);
+    expect(answered.body.results[0]).toEqual({ id: 'pg-1', status: 'applied', detail: 'write-page: one page' });
+  });
+
+  it('accepts "operation promote all" as an absent ids list and can discard', async () => {
+    const controller = fakeController();
+    const handlers = createWikiHttpHandlers(new WikiStore(root), new StagingQueue(root), resolveConfig(), controller);
+    await call(handlers.review, '/wiki/review', 'POST', undefined, { headers: JSON_HEADERS, body: '{}' });
+    const dropped = await call(handlers.review, '/wiki/review', 'POST', undefined, {
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ action: 'discard', ids: ['pg-1'] }),
+    });
+    expect(dropped.status).toBe(200);
+    expect(dropped.body.discarded).toBe(1);
+    expect(controller.seen).toEqual([{ ids: undefined, action: 'promote' }, { ids: ['pg-1'], action: 'discard' }]);
+  });
+
+  it('is POST only, and needs a JSON content type (the cross-origin fence)', async () => {
+    const controller = fakeController();
+    const handlers = createWikiHttpHandlers(new WikiStore(root), new StagingQueue(root), resolveConfig(), controller);
+
+    const readAsGet = await call(handlers.review, '/wiki/review');
+    expect(readAsGet.status).toBe(405);
+
+    // A cross-origin HTML form can send this body; it cannot send the JSON type.
+    const asForm = await call(handlers.review, '/wiki/review', 'POST', undefined, {
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'ids=pg-1',
+    });
+    expect(asForm.status).toBe(415);
+    expect(controller.review).not.toHaveBeenCalled();
+  });
+
+  it('refuses bodies that are not a selection of page-slug ids', async () => {
+    const handlers = createWikiHttpHandlers(new WikiStore(root), new StagingQueue(root), resolveConfig(), fakeController());
+    const cases = [
+      '{', // not JSON
+      JSON.stringify({ ids: 'pg-1' }), // not an array
+      JSON.stringify({ ids: ['../../etc/passwd'] }), // path escape attempt
+      JSON.stringify({ ids: ['ok', 42] }), // not a string
+      JSON.stringify({ action: 'demote' }), // unknown action
+    ];
+    for (const body of cases) {
+      const answered = await call(handlers.review, '/wiki/review', 'POST', undefined, { headers: JSON_HEADERS, body });
+      expect(answered.status, body).toBe(400);
+      expect(answered.body.error).toMatch(/^wiki-http\//);
+    }
+  });
+
+  it('refuses an oversized body', async () => {
+    const handlers = createWikiHttpHandlers(new WikiStore(root), new StagingQueue(root), resolveConfig(), fakeController());
+    const body = JSON.stringify({ ids: Array.from({ length: 4000 }, (_, index) => `pg-${index}-aaaaaaaa`) });
+    const answered = await call(handlers.review, '/wiki/review', 'POST', undefined, { headers: JSON_HEADERS, body });
+    expect(answered.status).toBe(413);
+  });
+
+  it('answers 501 rather than pretending to write when the tools are not composed', async () => {
+    const handlers = createWikiHttpHandlers(new WikiStore(root), new StagingQueue(root), resolveConfig());
+    const answered = await call(handlers.review, '/wiki/review', 'POST', undefined, { headers: JSON_HEADERS, body: '{}' });
+    expect(answered.status).toBe(501);
+    expect(answered.body.error).toBe('wiki-http/not-writable');
   });
 });

@@ -53,12 +53,44 @@ export interface ToolsHost {
         info?: (message: string, ...args: unknown[]) => void;
     } | undefined;
 }
-/** What `registerWikiTools` hands back to the plugin entry. */
+/** One proposal's fate, as both `wiki_review` and the browser pane report it. */
+export interface ReviewRow {
+    id: string;
+    status: string;
+    detail: string;
+}
+/** The outcome of applying or dropping a set of staged proposals. */
+export interface ReviewOutcome {
+    action: 'promote' | 'discard';
+    /** Proposals this call wrote into the live wiki. */
+    applied: number;
+    /** Proposals that were tried and refused (each reason is in `results`). */
+    rejected: number;
+    /** Proposals removed from staging/ without being written. */
+    discarded: number;
+    /** Ids the caller named that are not pending. */
+    unknown_ids: string[];
+    /** What is left in staging/ afterwards. */
+    pending_total: number;
+    results: ReviewRow[];
+}
+/**
+ * The human's side of the write gate, reachable without a model.
+ *
+ * This is the same code `wiki_review` runs after its approval step, exposed as a
+ * plain function so the sidebar list can apply proposals: an authenticated click
+ * in the pane *is* the approval the queue was waiting for, so no seam is asked.
+ * Nothing is bypassed — sources are written first, mutations go through the same
+ * `Mutator` (graph edges, backlinks and the journal included), and the queue
+ * entry is dropped only after its proposal settled.
+ */
 export interface WikiToolsHandle {
     /** The live snapshot the prompt section reads. */
     stats: WikiPromptStats;
     /** Recompute page/pending counts after startup initialization or out-of-band edits. */
     refresh(): Promise<void>;
+    /** Apply (`promote`) or drop (`discard`) staged proposals named by id, or all of them. */
+    review(ids: string[] | undefined, action: 'promote' | 'discard'): Promise<ReviewOutcome>;
 }
 /**
  * Optional collaborators the 0.5 tool set reads. Kept as a bag so the tool
