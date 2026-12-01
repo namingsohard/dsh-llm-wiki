@@ -41,6 +41,19 @@ dsh --profile web --dump-config | Select-String wiki -Context 1,2
 
 **验证：** 新建会话提问 *“Wiki 里关于 X 有什么知识？”*。安装成功的表现是 Agent 调用 `wiki_search` 并在全新 Wiki 上返回 `coverage: none`；首次启动后 `~/.dsh/wiki` 下会出现骨架（`index.md`、`concepts/` 等）。
 
+### 更新
+
+DSH 的插件页只对三种安装形态提供「更新」：安装包自带官方目录的、从 npm 注册表安装的，以及**固定到某个 commit 的 Git 依赖**。本插件用第三种，且不需要发布到 npm——仓库里自带格式 1 的插件市场索引 [`market/index.json`](market/index.json)，其中每个版本都指向提供它的那个 commit。
+
+一次性设置，之后每次发版都只是点一下：
+
+1. 设置 → 插件：启用「插件市场」（`@deepseek-ai/dsh-plugin-market-bundle`，随附 profile 默认不启用）。
+2. 在市场索引设置里加入：`git+https://github.com/namingsohard/dsh-llm-wiki.git?path=market/index.json&ref=main`
+3. 把当前这份「分支依赖」的安装固定到某个 commit：在插件页卸载后从市场重新安装（市场用 `git+…#<commit>` 安装），或一条命令
+   `dsh plugin --profile desktop add 'git+https://github.com/namingsohard/dsh-llm-wiki.git#<commit>'`
+
+之后市场里会出现新版本条目与「更新」按钮，点一下即原地替换（宿主走移除—安装—回滚路径，新版本加载失败会回滚）。细节与生成脚本见 [docs/market-index.md](docs/market-index.md)。
+
 ## 宿主兼容性
 
 本插件对宿主提出的兼容性主张只有一个 range：**`engines.dsh: ">=0.2.1-rc.2"`**。决定一个 bundle 到底会不会被加载的是 `dsh-app-boot`，而从 0.2.1-rc.1 起这个字段单独定夺——执行的是 `semver.satisfies(宿主版本, range, { includePrerelease: true })`，预发布版本正常参与比较——`peerDependencies` 如今只为安装器携带同一份字符串。只要不满足，整个 bundle 就被跳过：宿主日志里一行 `Plugin dsh-llm-wiki@… is incompatible with dsh …: requirements {…}`，插件条目被置为 disabled，而“工具凭空消失”这件事再没有别的线索。低于下限的宿主（下表里的 0.1.5 → 0.2.1-rc.1 那条线）是被有意跳过的；逐个列举过它们的 0.3.1 及更早版本仍会在那些宿主上加载。

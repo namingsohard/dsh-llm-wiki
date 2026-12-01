@@ -1,6 +1,6 @@
 {
   "name": "dsh-llm-wiki",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Agent semantic memory for DeepSeek Harness: a file-based Markdown wiki with knowledge routing, incremental mutation, a self-maintaining link graph, and linting.",
   "type": "module",
   "main": "./lib/index.js",
@@ -30,7 +30,9 @@
     "replay": "node scripts/replay.mjs",
     "compat": "node scripts/compat/check.mjs",
     "prompt:size": "node scripts/prompt-size.mjs",
-    "prepack": "pnpm build && pnpm typecheck"
+    "prepack": "pnpm build && pnpm typecheck",
+    "market:index": "node scripts/market-index.mjs",
+    "market:check": "node scripts/market-index.mjs --check"
   },
   "keywords": [
     "deepseek-harness",
@@ -41,6 +43,12 @@
     "agent"
   ],
   "license": "MIT",
+  "author": "namingsohard",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/namingsohard/dsh-llm-wiki.git"
+  },
+  "homepage": "https://github.com/namingsohard/dsh-llm-wiki#readme",
   "engines": {
     "node": ">=22",
     "dsh": ">=0.2.1-rc.2"

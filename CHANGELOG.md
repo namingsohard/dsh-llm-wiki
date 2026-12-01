@@ -5,6 +5,46 @@ summary per release: what changed, and what a user has to do about it. Design
 notes and evidence live in `docs/` (see `docs/release-0.6.0.md` for the latest
 release). Releases before 0.5.0 were not recorded in this file.
 
+## 0.6.1
+
+The release that gives the plugin an update channel. 0.6.0 fixed what the wiki
+*writes*; this one fixes how the wiki itself gets *delivered*. DSH's in-place
+「更新」 exists for three shapes of installation — a bundle the official catalog
+ships, an npm registry dependency under the package's own name, and a Git
+dependency pinned to one full commit. This plugin was none of them: installed from
+a branch spec, it could only be replaced by hand.
+
+### Added
+
+- **A plugin market index in the repository** ([`market/index.json`](market/index.json)).
+  Format 1, Git sourced: every version names the commit that provides it, which is
+  the shape the manager offers an update for. The chart starts at 0.4.0, the first
+  release declaring `engines.dsh` — a version without that range would claim to run
+  on every DSH release and leave the market's compatibility check nothing to check.
+  Once the market is enabled and the index address is added, each release appears as
+  「更新」 and replaces the installed copy in place through the manager's own
+  remove–install–restore path.
+- **`scripts/market-index.mjs`** generates the index from git history (`--check`
+  reports drift), and **[`test/market-index.test.ts`](test/market-index.test.ts)**
+  holds it to format 1 *and* to the obligations the Host's validator explicitly
+  cannot check: the commit exists in this repository, and its manifest declares the
+  listed version and range.
+- **Docs.** [`docs/market-index.md`](docs/market-index.md) explains which install
+  shapes get the button and why a branch spec never does; both READMEs gained an
+  “Updates” section with the three setup steps.
+
+### Notes
+
+- Updating in place needs the installation to be a *pinned commit*, not a branch.
+  The README's `github:namingsohard/dsh-llm-wiki` install resolves HEAD again and
+  carries no commit, so `pinnedGitOrigin()` finds nothing to update from. The
+  migration is one step — uninstall and install from the market, or
+  `dsh plugin --profile desktop add 'git+https://github.com/namingsohard/dsh-llm-wiki.git#<commit>'`
+  — and no wiki data moves.
+- No runtime change: `lib/` is identical to 0.6.0. `package.json` gained
+  `repository`, `homepage` and `author`, and the version moved so the index has a
+  release commit to chart.
+
 ## 0.6.0
 
 The release that unblocks a queue nobody could answer: with approval prompts

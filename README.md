@@ -39,7 +39,20 @@ dsh --profile web --dump-config | Select-String wiki -Context 1,2
 
 Expect a `# == dsh-llm-wiki` layer containing `- id: wiki`. Then restart the app.
 
-**Verify:** start a session and ask *"What does the wiki know about X?"* A working install calls `wiki_search` and reports `coverage: none` on a fresh wiki; the skeleton (`index.md`, `concepts/`, …) appears under `~/.dsh/wiki` on first start.
+**Verify:** start a session and ask *"What does the wiki know about X?"* A working install calls `wiki_search` and reports `coverage: none` on a fresh wiki; the skeleton (`index.md`, `concepts/…`) appears under `~/.dsh/wiki` on first start.
+
+### Updates
+
+DSH offers an in-place 「更新」 for three shapes of installation: a bundle its official catalog ships, an npm registry dependency under the package's own name, and a Git dependency **pinned to one full commit**. This plugin uses the third, without publishing to npm — the repository carries a format-1 plugin market index, [`market/index.json`](market/index.json), whose every version names the commit that provides it.
+
+Set it up once; after that each release is a click:
+
+1. Settings → Plugins: enable the plugin market (`@deepseek-ai/dsh-plugin-market-bundle`; shipped profiles leave it off).
+2. Add this address to the market's indexes: `git+https://github.com/namingsohard/dsh-llm-wiki.git?path=market/index.json&ref=main`
+3. Pin this installation to a commit: uninstall it in the plugin page and install it from the market (which installs `git+…#<commit>`), or in one step
+   `dsh plugin --profile desktop add 'git+https://github.com/namingsohard/dsh-llm-wiki.git#<commit>'`
+
+The market then lists each newer version with 「更新」, which replaces the copy in place through the manager's own remove–install–restore path (a version that fails to load is rolled back). Details and the generator: [`docs/market-index.md`](docs/market-index.md).
 
 ## Host compatibility
 
