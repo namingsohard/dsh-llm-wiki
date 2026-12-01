@@ -76,7 +76,18 @@ Setup, once:
 1. Enable the plugin market (`@deepseek-ai/dsh-plugin-market-bundle`); the shipped profiles
    do not enable it by default, and it brings the 发现 page.
 2. Add the address above to the market's indexes (设置 → 插件市场 → 索引, or
-   `pluginMarket.setIndexes`).
+   `pluginMarket.setIndexes`). It can also live in the profile as a patch entry, which is
+   what survives a reinstall of the app:
+
+   ```yaml
+   - id: plugin-market
+     config:
+       indexes:
+         - 'git+https://github.com/namingsohard/dsh-llm-wiki.git?path=market/index.json&ref=main'
+   ```
+
+   `indexes` is a volatile option — the running market takes it at mount, so a change
+   applies on the next start (the in-market index editor applies immediately).
 3. Switch this installation from the branch spec to a pinned commit **once**. A copy
    installed from a branch is not "installed from a Git commit", so the market offers
    *install* rather than *update* for it. Either uninstall it in the plugin page and install
