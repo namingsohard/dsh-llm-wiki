@@ -301,14 +301,28 @@ function stagedPayload(entry: StagedEntry): Record<string, unknown> {
   return { ...entry };
 }
 
-/** The subset of the composition's `connection` service the fence calls. */
+/**
+ * The subset of the composition's `connection` service the fence calls.
+ *
+ * `requestRejection` is optional because DSH 0.2.3 removed it: route admission
+ * moved into `webServer` itself (`WebRoute.auth` plus `connection.admit()`), and
+ * the admitted Peer arrives as the handler's third argument. Both shapes are
+ * supported because `engines.dsh` carries no upper bound — a host either proves
+ * admission by handing us a peer or by answering the request-time fence.
+ */
 interface ConnectionFence {
-  requestRejection(req: WikiHttpRequest): number | undefined;
+  requestRejection?(req: WikiHttpRequest): number | undefined;
 }
 
-/** The subset of the composition's `webServer` service routes register on. */
+/**
+ * The subset of the composition's `webServer` service routes register on.
+ *
+ * The trailing `peer` is 0.2.3's admitted Peer (`WebRoute.handler` gained it);
+ * 0.2.1/0.2.2 call the same handler with two arguments, which is why the
+ * parameter is optional here.
+ */
 interface WebServerSeat {
-  register(route: { kind: 'exact'; path: string; handler: (req: WikiHttpRequest, res: WikiHttpResponse) => Promise<void> }): () => void;
+  register(route: { kind: 'exact'; path: string; handler: (req: WikiHttpRequest, res: WikiHttpResponse, peer?: unknown) => Promise<void> | void }): () => void;
 }
 
 /** Mount-order patience: which service arrives before this plugin is a per-boot race. */
@@ -323,9 +337,10 @@ const REGISTER_WAIT_MS = 45_000;
  * Neither service is captured once at apply time, because mount order is a
  * per-boot race (one boot served live 404s after `connection` turned out to
  * mount after this fiber). `webServer` is therefore awaited through bounded
- * retries, and the `connection` fence is resolved per request: absent means
- * fail closed with 503, and the moment the composition provides it every
- * route answers again — no host restart, the pane's reload is enough.
+ * retries, and admission is decided per request: a host that hands the route an
+ * admitted Peer (0.2.3+) needs nothing more, one that exposes the request-time
+ * fence (0.2.1/0.2.2) is asked through it, and a host offering neither fails
+ * closed with 503 — no host restart, the pane's reload is enough.
  */
 export function registerWikiHttp(ctx: Context, store: WikiStore, staging: StagingQueue, config: WikiConfig): void {
   const handlers = createWikiHttpHandlers(store, staging, config);
@@ -338,19 +353,56 @@ export function registerWikiHttp(ctx: Context, store: WikiStore, staging: Stagin
     let disposers: (() => void)[] | undefined;
 
     const fence = (): ConnectionFence | undefined => ctx.get('connection', false) as ConnectionFence | undefined;
-    const guard = (req: WikiHttpRequest, res: WikiHttpResponse): boolean => {
+
+    /**
+     * Answer the request here and return `true`, or leave it to the handler.
+     *
+     * Fail closed, but never throw: DSH answers a route handler that throws with
+     * a bare `400` and no body (`dsh-host-webserver` — `writeHead(400)` in the
+     * dispatch catch), which a pane can only report as `http/400`. So every way
+     * of not proving admission ends in a status this module writes itself.
+     */
+    const guard = (req: WikiHttpRequest, res: WikiHttpResponse, peer?: unknown): boolean => {
+      // 0.2.3+: the host matched the route, applied its own auth policy to the
+      // request and handed the admitted Peer to this handler. That peer *is* the
+      // proof of admission, so the request-time fence would be a second opinion
+      // about a decision the host already made — and on 0.2.3 it does not exist.
+      if (peer !== undefined) return false;
       const connection = fence();
+      const reject = connection?.requestRejection;
       if (connection === undefined) {
         // Fail closed: a web surface without the trust fence answers nothing.
         res.statusCode = 503;
         res.end();
         return true;
       }
-      const rejection = connection.requestRejection(req);
+      if (typeof reject !== 'function') {
+        // No peer and no request-time fence: this host proves admission some third
+        // way, and serving an unproven request would be worse than not serving.
+        res.statusCode = 503;
+        res.end();
+        return true;
+      }
+      let rejection: number | undefined;
+      try {
+        rejection = reject.call(connection, req);
+      } catch (error) {
+        ctx.logger?.warn?.('dsh-llm-wiki: trust fence threw for %s: %s', req.url, error instanceof Error ? error.message : String(error));
+        res.statusCode = 503;
+        res.end();
+        return true;
+      }
       if (rejection === undefined) return false;
       res.statusCode = rejection;
       res.end();
       return true;
+    };
+
+    /** How this host proves admission, for the one line the boot log carries. */
+    const admissionMode = (): string => {
+      const connection = fence();
+      if (connection === undefined) return 'pending';
+      return typeof connection.requestRejection === 'function' ? 'request fence' : 'host route auth';
     };
 
     const tryRegister = (): (() => void)[] | undefined => {
@@ -362,8 +414,8 @@ export function registerWikiHttp(ctx: Context, store: WikiStore, staging: Stagin
           webServer.register({
             kind: 'exact',
             path,
-            handler: async (req, res) => {
-              if (guard(req, res)) return;
+            handler: async (req, res, peer?: unknown) => {
+              if (guard(req, res, peer)) return;
               await handler(req, res).catch((error: unknown) => {
                 // A settled header means the only honest answer is to drop the socket body.
                 if (res.statusCode >= 200 && res.writableEnded !== true) sendJson(res, 500, { ok: false, error: 'wiki-http/internal' });
@@ -376,12 +428,7 @@ export function registerWikiHttp(ctx: Context, store: WikiStore, staging: Stagin
       route(WIKI_TREE_ROUTE, handlers.tree);
       route(WIKI_PAGE_ROUTE, handlers.page);
       route(WIKI_STAGED_ROUTE, handlers.staged);
-      ctx.logger?.info?.(
-        'dsh-llm-wiki: wiki browser routes active at %s (root %s, fence %s)',
-        WIKI_TREE_ROUTE,
-        store.root,
-        fence() === undefined ? 'pending' : 'ready',
-      );
+      ctx.logger?.info?.('dsh-llm-wiki: wiki browser routes active at %s (root %s, admission %s)', WIKI_TREE_ROUTE, store.root, admissionMode());
       return registered;
     };
 

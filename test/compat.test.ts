@@ -101,6 +101,13 @@ export const MEASURED_HOSTS: readonly string[] = [
   // to the gate 0.2.2 itself ships (byte-identical to 0.2.1-rc.2's), and 32/32 seams
   // this plugin reads still identical. Nothing to do on the manifest side.
   '0.2.2-rc.5',
+  // Measured 2026-12-xx on the installed Desktop host: the range still admits it and
+  // the plugin still loads, but `connection.requestRejection` is gone — admission
+  // moved to `WebRoute.auth` plus the Peer handed to every route handler. v0.5.0
+  // called the removed method unguarded, the route threw, and `dsh-host-webserver`
+  // answers a throwing handler with a bare 400 (the pane's `http/400`). 0.5.1 proves
+  // admission by either seam.
+  '0.2.3-alpha.2',
 ];
 
 /**

@@ -166,7 +166,7 @@ src/
 └── tools/                    the eight model-facing tools
 client/wiki-client.js         hand-written browser bundle (sidebar Wiki tab)
 prompts/                      router / extraction / mutation / validation playbooks
-test/                         vitest suites (307 tests, incl. the host-compatibility contract)
+test/                         vitest suites (310 tests, incl. the host-compatibility contract)
 ```
 
 Deep design notes (why link-only sources, why the resident prompt is byte-stable, why the nudge rides the tool result and the pre-step rather than the turn boundary) live in `DSH-Wiki_Project_Blueprint.md` and the playbooks under `prompts/`. Per-release notes are in [`CHANGELOG.md`](CHANGELOG.md); [`docs/release-0.5.0.md`](docs/release-0.5.0.md) is the long form of the capture-loop release, with the evidence behind it archived in [`docs/audit-0.4/`](docs/audit-0.4/README.md).
@@ -177,7 +177,7 @@ Deep design notes (why link-only sources, why the resident prompt is byte-stable
 pnpm install
 pnpm build        # tsc -> lib/ (committed; DSH loads it directly)
 pnpm typecheck
-pnpm test         # vitest, 307 tests
+pnpm test         # vitest, 310 tests
 pnpm smoke        # end-to-end passes against the built artifact
 pnpm replay       # replay recorded sessions through the capture-debt tracker
 pnpm prompt:size  # guard the resident-prompt byte budget

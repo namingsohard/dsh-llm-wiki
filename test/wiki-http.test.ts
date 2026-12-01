@@ -21,9 +21,10 @@ afterEach(async () => {
 
 /** Collect one handler call against a fake response. */
 async function call(
-  handler: (req: WikiHttpRequest, res: WikiHttpResponse) => Promise<void>,
+  handler: (req: WikiHttpRequest, res: WikiHttpResponse, peer?: unknown) => Promise<void> | void,
   url: string,
   method = 'GET',
+  peer?: unknown,
 ): Promise<{ status: number; body: any }> {
   const chunks: string[] = [];
   const res: WikiHttpResponse = {
@@ -35,7 +36,7 @@ async function call(
       this.writableEnded = true;
     },
   };
-  await handler({ method, url }, res);
+  await handler({ method, url }, res, peer);
   const text = chunks.join('');
   let body: unknown;
   try {
@@ -193,7 +194,7 @@ describe('wiki-http /wiki/staged', () => {
 interface FakeRoute {
   kind: string;
   path: string;
-  handler: (req: WikiHttpRequest, res: WikiHttpResponse) => Promise<void>;
+  handler: (req: WikiHttpRequest, res: WikiHttpResponse, peer?: unknown) => Promise<void> | void;
 }
 
 /** A context whose services appear on demand, mirroring a racing composition. */
@@ -293,6 +294,40 @@ describe('wiki-http registration race', () => {
     expect(live.routes).toHaveLength(3);
     live.dispose();
     expect(live.routes).toHaveLength(0);
+  });
+
+  // DSH 0.2.3 replaced the request-time fence with route admission: `webServer`
+  // matches the route, applies `WebRoute.auth` itself and hands the admitted Peer
+  // to the handler. The plugin called the removed `connection.requestRejection`
+  // unguarded, the route threw, and the host answers a throwing handler with a
+  // bare 400 — which the pane can only show as `http/400`.
+  it('serves the route when the host hands it an admitted peer and exposes no fence', async () => {
+    const host = fakeHost();
+    host.serve('webServer', host.webServer);
+    host.serve('connection', { admit: () => ({ peer: {} }) });
+    registerWikiHttp(host.ctx, new WikiStore(root), new StagingQueue(root), resolveConfig());
+
+    const tree = routeOf(host, '/wiki/tree');
+    expect((await call(tree.handler, '/wiki/tree', 'GET', { id: 'peer-1' })).status).toBe(200);
+    // Without a peer and without a fence there is no admission proof: fail closed
+    // with a status this module writes, never by throwing (which the host would
+    // turn into that bare 400).
+    expect((await call(tree.handler, '/wiki/tree')).status).toBe(503);
+  });
+
+  it('answers 503 instead of throwing when the fence itself explodes', async () => {
+    const host = fakeHost();
+    host.serve('webServer', host.webServer);
+    host.serve('connection', {
+      requestRejection: () => {
+        throw new Error('seam changed shape');
+      },
+    });
+    registerWikiHttp(host.ctx, new WikiStore(root), new StagingQueue(root), resolveConfig());
+    const page = routeOf(host, '/wiki/page');
+    const answered = await call(page.handler, '/wiki/page?kind=concepts&id=lod');
+    expect(answered.status).toBe(503);
+    expect(typeof answered.body).toBe('string');
   });
 });
 

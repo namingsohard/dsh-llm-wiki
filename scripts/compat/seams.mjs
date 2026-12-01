@@ -89,7 +89,15 @@ export const SEAMS = [
   // capture and only the dispose-function return type is pinned. The widened shape
   // itself is printed under OBSERVATIONS.
   ['web surface: WebRoute exact + register', 'dsh-host-webserver', /(export type WebRouteKind = 'exact' \| 'prefix';)|register\(route: WebRoute(?:\s*\|\s*\w+)*\)(: \(\) => void;)/],
-  ['trust fence: requestRejection shape', 'dsh-client-connection', /requestRejection\(request: ConnectionTrustRequest\): ConnectionRequestRejection;|export type ConnectionRequestRejection = 401 \| 403 \| undefined;/],
+  // 0.2.3 deleted `connection.requestRejection`: admission moved into the web
+  // surface itself, which applies `WebRoute.auth` to the request and hands the
+  // admitted Peer to the handler as its third argument. Both entries stay because
+  // `engines.dsh` has no upper bound — a host either answers the request-time fence
+  // (≤0.2.2) or hands us a peer (0.2.3+), and the plugin proves admission by
+  // whichever of the two it finds.
+  ['trust fence (≤0.2.2): requestRejection shape', 'dsh-client-connection', /requestRejection\(request: ConnectionTrustRequest\): ConnectionRequestRejection;|export type ConnectionRequestRejection = 401 \| 403 \| undefined;/],
+  ['route admission (0.2.3+): admitted peer reaches the handler', 'dsh-host-webserver', /handler: \(req: IncomingMessage, res: ServerResponse, peer\?: PeerScope\)/],
+  ['route admission (0.2.3+): PeerAdmission vocabulary', 'dsh-client-connection', /export type PeerAdmission =/],
   ['client store: defineStore contract', 'dsh-client-store', /export type DefineStore = |export declare function defineStore/],
   ['client module id: ui-session', 'dsh-client-ui-session', /@deepseek-ai\/dsh-client-ui-session/],
 ];

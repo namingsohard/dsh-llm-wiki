@@ -514,37 +514,58 @@ describe('write gate: staging', () => {
     expect(still.pending[0]!.op).toBe('create');
   });
 
-  it('a refusal discards the proposals it covered — the user said this is not wiki material', async () => {
+  it('keeps the proposals when the approval never reached the user — no prompt, no verdict', async () => {
+    // A session that disables prompts (full access) rejects every approval request
+    // automatically, so `rejected` arrives for a prompt nobody saw. v0.5.0 read
+    // that as "the user said no" and deleted the queue; the staged knowledge is
+    // not recoverable, so the only honest answer is to keep it and say why.
     granted.request.mockImplementation(async () => 'rejected');
     await propose();
     const promoted = await gated.call('wiki_review', {}, execWithAgent);
     expect(promoted.applied).toBe(0);
     expect(promoted.promoted).toBe(0);
-    expect(promoted.discarded).toBe(2);
-    expect(promoted.pending_total).toBe(0);
-    expect(promoted.note).toContain('declined');
-    expect(promoted.note).toContain('discarded 2 proposal(s) from staging/');
-    expect((await gated.staging.list()).entries).toHaveLength(0);
-    // Journaled, so the audit trail records a decision rather than silence.
-    expect(await journal(gated.root)).toContain('declined by the user: 2 proposal(s) discarded from staging/');
+    expect(promoted.discarded).toBe(0);
+    expect(promoted.pending_total).toBe(2);
+    expect(promoted.note).toContain('stay in staging/');
+    expect(promoted.note).toContain('"discard"');
+    expect(promoted.note).toContain('"off"');
+    expect((await gated.staging.list()).entries).toHaveLength(2);
   });
 
-  it('a cancelled prompt discards too, so an abandoned turn leaves no queue behind', async () => {
+  it('a cancelled prompt keeps the queue too, so an interrupted turn loses nothing', async () => {
     granted.request.mockImplementation(async () => 'cancelled');
     await propose();
     const promoted = await gated.call('wiki_review', {}, execWithAgent);
-    expect(promoted.discarded).toBe(2);
-    expect((await gated.staging.list()).entries).toHaveLength(0);
+    expect(promoted.discarded).toBe(0);
+    expect(promoted.pending_total).toBe(2);
+    expect((await gated.staging.list()).entries).toHaveLength(2);
   });
 
-  it('a refusal drops only what it covered — proposals nobody was shown survive', async () => {
+  it('an unanswered targeted review keeps everything, covered ids included', async () => {
     const { saved } = await propose();
     granted.request.mockImplementation(async () => 'rejected');
     const refused = await gated.call('wiki_review', { ids: [saved.staged_as] }, execWithAgent);
-    expect(refused.discarded).toBe(1);
-    expect(refused.pending_total).toBe(1);
+    expect(refused.discarded).toBe(0);
+    expect(refused.pending_total).toBe(2);
     const still = await gated.call('wiki_review', { action: 'list' });
-    expect(still.pending[0]!.op).toBe('create');
+    expect(still.pending.map((row: { op: string }) => row.op)).toEqual(['source_save', 'create']);
+  });
+
+  it('promotes a leftover queue without asking once the gate is off', async () => {
+    // The escape hatch for a session that auto-rejects approvals: turn the gate
+    // off and the queue is bookkeeping, not a decision — there is nothing left to
+    // approve because nothing is held back any more.
+    await propose();
+    const open = await makeWiki({ approval: 'off', wikiRoot: gated.root });
+    try {
+      const promoted = await open.call('wiki_review', {}, execWithAgent);
+      expect(granted.request).not.toHaveBeenCalled();
+      expect(promoted.applied).toBe(2);
+      expect(promoted.pending_total).toBe(0);
+      expect((await new StagingQueue(gated.root).list()).entries).toHaveLength(0);
+    } finally {
+      await rm(open.root, { recursive: true, force: true });
+    }
   });
 
   it('fails closed when no approval channel is composed', async () => {

@@ -176,18 +176,26 @@ const GOOD = { reusability: 3, stability: 3, novelty: 2, abstraction: 3 };
     assert.equal(guide.found, true);
     assert.ok(guide.playbook.includes('Incremental Mutation'));
 
-    // A refusal is a verdict on the content: the declined batch is dropped, not parked.
+    // An unanswered prompt is not a verdict on the content: the batch stays parked
+    // where the user can still promote or drop it. A session that disables prompts
+    // (full access) rejects every approval request automatically, so `rejected` can
+    // arrive for a prompt nobody ever saw — deleting the queue on that signal loses
+    // staged knowledge for good, while keeping it costs one entry `discard` removes.
     const stubborn = await boot({}, 'rejected');
     try {
       await stubborn.call('wiki_mutate', { operations: [{ op: 'create', title: 'Held Back', body: 'x', admission: GOOD }] });
       const refused = await stubborn.call('wiki_review', {});
       assert.equal(refused.applied, 0);
-      assert.equal(refused.discarded, 1);
-      assert.ok(refused.note.includes('declined'));
+      assert.equal(refused.discarded, 0);
+      assert.ok(refused.note.includes('stay in staging/'));
       const afterRefusal = await stubborn.call('wiki_review', { action: 'list' });
-      assert.equal(afterRefusal.pending_total, 0, 'a declined batch is discarded, not left to pile up');
+      assert.equal(afterRefusal.pending_total, 1, 'an unanswered review keeps the queue');
       const stillEmpty = await stubborn.call('wiki_search', { query: 'held back' });
-      assert.equal(stillEmpty.hits.length, 0);
+      // Staging is not the live wiki: 0.5 lets search *see* a pending proposal as
+      // `staged` coverage, but nothing about it is answerable knowledge yet.
+      assert.equal(stillEmpty.coverage, 'staged', 'a parked proposal is not live knowledge');
+      const dropped = await stubborn.call('wiki_review', { action: 'discard' });
+      assert.equal(dropped.discarded, 1, 'only an explicit discard removes it');
     } finally {
       await rm(stubborn.root, { recursive: true, force: true });
     }

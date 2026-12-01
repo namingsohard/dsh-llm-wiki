@@ -62,9 +62,10 @@ export declare function createWikiHttpHandlers(store: WikiStore, staging: Stagin
  * Neither service is captured once at apply time, because mount order is a
  * per-boot race (one boot served live 404s after `connection` turned out to
  * mount after this fiber). `webServer` is therefore awaited through bounded
- * retries, and the `connection` fence is resolved per request: absent means
- * fail closed with 503, and the moment the composition provides it every
- * route answers again — no host restart, the pane's reload is enough.
+ * retries, and admission is decided per request: a host that hands the route an
+ * admitted Peer (0.2.3+) needs nothing more, one that exposes the request-time
+ * fence (0.2.1/0.2.2) is asked through it, and a host offering neither fails
+ * closed with 503 — no host restart, the pane's reload is enough.
  */
 export declare function registerWikiHttp(ctx: Context, store: WikiStore, staging: StagingQueue, config: WikiConfig): void;
 //# sourceMappingURL=wiki-http.d.ts.map

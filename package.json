@@ -1,6 +1,6 @@
 {
   "name": "dsh-llm-wiki",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Agent semantic memory for DeepSeek Harness: a file-based Markdown wiki with knowledge routing, incremental mutation, a self-maintaining link graph, and linting.",
   "type": "module",
   "main": "./lib/index.js",

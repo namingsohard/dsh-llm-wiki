@@ -166,7 +166,7 @@ src/
 └── tools/                    8 个模型可见工具
 client/wiki-client.js         手写浏览器 bundle（侧栏 Wiki tab）
 prompts/                      路由 / 抽取 / 变更 / 校验 playbook
-test/                         vitest 测试（307 个，含宿主兼容性契约测试）
+test/                         vitest 测试（310 个，含宿主兼容性契约测试）
 ```
 
 更深的设计论证（源层为何只存链接、常驻提示词为何字节稳定、提醒为何走工具结果与 pre-step 而不是轮次边界）见 `DSH-Wiki_Project_Blueprint.md` 与 `prompts/` 下的 playbooks。逐版本变更见 [`CHANGELOG.md`](CHANGELOG.md)；[`docs/release-0.5.0.md`](docs/release-0.5.0.md) 是本次捕获闭环版本的长文说明，其证据归档在 [`docs/audit-0.4/`](docs/audit-0.4/README.md)。
@@ -177,7 +177,7 @@ test/                         vitest 测试（307 个，含宿主兼容性契约
 pnpm install
 pnpm build        # tsc -> lib/（已提交，DSH 直接加载）
 pnpm typecheck
-pnpm test         # vitest，307 个测试
+pnpm test         # vitest，310 个测试
 pnpm smoke        # 对构建产物跑端到端
 pnpm replay       # 用真实会话语料离线回放捕获债务判定
 pnpm prompt:size  # 常驻提示词的体积守卫

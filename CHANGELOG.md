@@ -5,6 +5,42 @@ summary per release: what changed, and what a user has to do about it. Design
 notes and evidence live in `docs/` (see `docs/release-0.5.0.md` for this
 release). Releases before 0.5.0 were not recorded in this file.
 
+## 0.5.1
+
+The release that survives a harness upgrade: 0.5.0 was correct on the host it was
+composed against (0.2.1–0.2.2) and broke on the first host that moved the seam.
+
+### Fixed
+
+- **The right-sidebar pane answers again on DSH 0.2.3+.** The three browser
+  routes proved trust by calling `connection.requestRejection`, which 0.2.3
+  removed — admission moved into the web surface (`WebRoute.auth`) and the
+  admitted Peer is now handed to every route handler. The call threw, and
+  `dsh-host-webserver` answers a route handler that throws with a bare `400` and
+  no body, which the pane can only render as `读取 wiki 失败：http/400`. The guard
+  now proves admission by whichever the host offers — an admitted peer first, the
+  request-time fence for ≤0.2.2 — and every other path (no peer, no fence, a
+  fence that throws) ends in a `503` this plugin writes itself instead of an
+  exception. One rule: a route handler never throws.
+- **An unanswered review no longer deletes staged knowledge.** `wiki_review`
+  `promote` now keeps the proposals when the approval comes back `rejected` or
+  `cancelled`; only `action: "discard"` removes them. A session that disables
+  approval prompts (full access) rejects every approval request automatically, so
+  `rejected` can mean "nobody was ever asked" — and 0.5.0 dropped the queue on
+  that signal, permanently.
+
+### Added
+
+- **`wiki.approval: "off"` promotes the queue without asking.** With the gate off
+  nothing is held back any more, so applying the leftover proposals is
+  bookkeeping rather than a decision. This is the way out of a session that
+  auto-rejects approvals: set the gate off, call `wiki_review`, and the staged
+  pages land.
+
+### Notes
+
+- No config change is needed to upgrade; `engines.dsh` is unchanged.
+
 ## 0.5.0
 
 The release that closes "search found nothing → it went to the web → nothing was
